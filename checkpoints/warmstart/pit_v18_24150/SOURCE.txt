@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_pit_velocity/2026-11-27_14-14-00_pit-v18-yawmix-floor0-ws-v17at23700
+ckpt: model_24150.pt
+md5: a27275d795286b8d40bf4e5a269bf3f1

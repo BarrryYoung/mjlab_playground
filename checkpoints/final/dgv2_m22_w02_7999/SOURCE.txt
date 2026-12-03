@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_cmd_dgv2_m22_velocity/2026-11-10_13-54-17_tl1ta1p05a001fsc035-004u05sa003dgv2w02bp2alldownpush10ts01ent001-m22-scratch
+ckpt: model_7999.pt
+md5: 9d1bacc564a204573f5b8066bc661352

@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_rough_straight_h6_lownoise_ht0003_velocity/2026-11-24_13-24-29_straight-h6-lownoise-ht0003-en5e4-n4096-ws-flaten5e4n4096
+ckpt: model_10100.pt
+md5: 0a257602a628a5dd20b87fe36068c5fc

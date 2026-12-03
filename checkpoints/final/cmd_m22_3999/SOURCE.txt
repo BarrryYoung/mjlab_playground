@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_cmd_m22_velocity/2026-11-06_15-05-56_tl1ta1p05a001fsc035-004u05sa003dg02-ta025
+ckpt: model_3999.pt
+md5: 5b17684e2fadac0557af6d6e05fa40bb

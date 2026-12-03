@@ -1,0 +1,4 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_yaw2_fb_low_m22_velocity/init_low_gate005_resume_model5997
+ckpt: model_5997.pt
+md5: 1cbd387f1b7aaab48d6dbc73ffc985f8
+note: fb_low_m22_6650 的起点；原始 run 未记录（目录名 init_low_gate005_resume_model5997）。

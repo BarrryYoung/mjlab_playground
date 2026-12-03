@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_bar_velocity/2026-11-27_17-08-32_bar-v1-ws-pitv22at26550
+ckpt: model_27650.pt
+md5: 76d0ef8192fb4f7fa95b47989f589b0e

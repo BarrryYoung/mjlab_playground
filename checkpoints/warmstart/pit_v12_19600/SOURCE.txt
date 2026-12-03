@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_pit_velocity/2026-11-27_06-01-49_pit-v12-tightpitch-ws-v11aat19050
+ckpt: model_19600.pt
+md5: 588bfa3a1cc62bde93ad64c13b169263

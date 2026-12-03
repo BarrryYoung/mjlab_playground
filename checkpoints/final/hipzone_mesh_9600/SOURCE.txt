@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_rough_straight_h6_lownoise_ht0003_hipzone_hullwheel_velocity/2026-11-26_18-28-16_straight-h6-lownoise-ht0003-en5e4-hipzone-hullwheel-n4096-ws-flaten5e4n4096
+ckpt: model_9600.pt
+md5: 07b81d40eba513e67c8df5a8b207f9b0

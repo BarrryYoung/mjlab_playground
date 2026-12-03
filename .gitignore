@@ -18,3 +18,17 @@ wandb/
 
 # Tools
 .ruff_cache/
+
+# Local scratch
+.artifacts/
+.claude/
+.pytest_cache/
+.rubbish/
+.run/
+draft_*/
+
+# Checkpoints kept in the repo (see docs/policies.md)
+!checkpoints/**/*.pt
+
+# tools/gait_eval/eval.sh output
+gait_eval_out/
