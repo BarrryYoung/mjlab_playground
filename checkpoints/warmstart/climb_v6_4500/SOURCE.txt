@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_climb_blind_velocity/2026-11-10_22-49-39_climb-v6-flatpose-bar
+ckpt: model_4500.pt
+md5: ed97e6656c6542c570d86843077c8683

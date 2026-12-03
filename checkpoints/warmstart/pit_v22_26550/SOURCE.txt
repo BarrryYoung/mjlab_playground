@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_pit_velocity/2026-11-27_15-58-44_pit-v22-slowcmd-ws-v21at25550
+ckpt: model_26550.pt
+md5: 9bc31ef7fcfffd2c2f1f534f78601ea8

@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_cmd_dgv2_m22_lownoise_lift_toer_hipzone0_straight_long_cyl_vxstep2_velocity/2026-12-02_05-18-23_scS1A
+ckpt: model_9498.pt
+md5: 827741c74d6f4a5eba8af89847b07acf

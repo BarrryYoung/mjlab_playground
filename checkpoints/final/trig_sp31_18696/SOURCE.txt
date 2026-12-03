@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_cmd_dgv2_m22_lownoise_lift_toer_hipzone0_straight_long_cyl_trig_velocity/SP31c18696_pull
+ckpt: model_18696.pt
+md5: c7bc3afacbfa94613ab7cfbb3f9e56dd

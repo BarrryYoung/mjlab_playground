@@ -491,7 +491,12 @@ class RewardLabViewer(ViserPlayViewer):
     # which silently kills checkpoint selection until "Use Latest" repairs it.
     entries = fetch_available()
     if entries:
-      mgr.current_name = entries[0][0]
+      # "" is a prefix of every label, so the stock Sync lookup still lands on a
+      # real option, and it never equals the latest name -- so "latest" always
+      # loads. Naming entries[0] here skipped the load whenever the run's newest
+      # checkpoint was also its oldest (single-checkpoint runs) or had the same
+      # file name as the one already loaded from another run.
+      mgr.current_name = ""
       # Load the newest one on the viewer's own thread rather than from here.
       self.request_action("FETCH_CHECKPOINT", "latest")
 

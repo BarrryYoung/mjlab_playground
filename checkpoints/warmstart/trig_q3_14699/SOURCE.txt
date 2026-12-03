@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_cmd_dgv2_m22_lownoise_lift_toer_hipzone0_straight_long_cyl_trig_velocity/warm_Q3
+ckpt: model_14699.pt
+md5: 3008d37feb1e88137082ceca56c47f74

@@ -1,0 +1,6 @@
+run: logs/rsl_rl/playground_go2w_rough_straight_h6_velocity/warmstart_a8ea1db
+ckpt: model_7999.pt
+md5: 1087a7c7ad454f65b712a6ee63e88bc7
+
+note: 原始 run 未找到；w05（dgv2 w0.5、开观测噪声）@7999，go2w 仓库 policies.md 里记作 a8ea1db。Rough-Straight-H6 从它热启动。
+Note: already converted to the rough input size (actor 342, critic 273) with tools/warmstart_ckpt.py; train.sh of rough_straight_h6_11800 copies it as is.

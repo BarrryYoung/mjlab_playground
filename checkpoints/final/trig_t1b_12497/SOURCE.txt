@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_cmd_dgv2_m22_lownoise_lift_toer_hipzone0_straight_long_cyl_trig_velocity/2026-12-02_11-26-26_T1b-trig3-pay07-from-S1A
+ckpt: model_12497.pt
+md5: 7a53127b031c80b99e0e72e220b3a972

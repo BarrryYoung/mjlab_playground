@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_pit_velocity/2026-11-27_06-30-31_pit-v13-tighter-lowent-ws-v12at19600
+ckpt: model_21599.pt
+md5: d8ede3f71f8c706552286fb02adda611

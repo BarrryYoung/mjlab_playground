@@ -1,0 +1,3 @@
+run: logs/rsl_rl/playground_go2w_flat_isaacobs_cmd_dgv2_m22_lownoise_lift_toer_hipzone0_straight_velocity/2026-12-01_12-51-05_en5e4-lift-toer025-hipzone0-straight03-cmdvx30-ws7999
+ckpt: model_10998.pt
+md5: 20038bc80f29079f773cf5df5a31a66b
