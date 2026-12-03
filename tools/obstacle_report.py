@@ -205,8 +205,10 @@ def _fixed(self, ids):
   for flag in ("is_world_env", "is_forward_env", "is_low_env"):
     if hasattr(self, flag):
       getattr(self, flag)[ids] = False
-  self._climb[ids] = True
-  self._axis_pending[ids] = False
+  # Climb commands only; a non-climb (e.g. rough) policy has no climb bit.
+  for flag, val in (("_climb", True), ("_axis_pending", False)):
+    if hasattr(self, flag):
+      getattr(self, flag)[ids] = val
 
 
 term._resample_command = _fixed.__get__(term)

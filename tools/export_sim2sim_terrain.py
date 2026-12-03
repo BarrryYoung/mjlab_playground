@@ -8,8 +8,17 @@ adds one keyframe per tile at the training spawn point (tile origin, base
 panel -> Key -> Load key. Key 0 (also what reset goes back to) = the tile
 picked by --home.
 
+Pit tasks (high_platform with the floor at z = -2h, rises up to -h and 0): h is
+read from the tile origin (-z / 2), not from step_height_range. --yaw 30 adds,
+for every climbing-column tile, two more keys turned +-30 deg (11-30).
+Row terrains (RowBarTerrainCfg etc., h0 + dh * row +- jitter): h is the height
+actually drawn for that tile. The scene disables multiccd: MuJoCo 3.11 (what
+unitree_mujoco links) has it on, giving each cylinder wheel 3 coincident
+contacts on a box where training (mujoco_warp) has 1; it made the legs jitter
+after yaw in the Pit V19 sim2sim (11-30).
+
 usage: python tools/export_sim2sim_terrain.py [--task T] [--seed S] [--home bar:0.40]
-                                               [--robot go2w_std_m22.xml] [--out PATH]
+                                               [--robot go2w_std_m22.xml] [--out PATH] [--yaw DEG]
 """
 
 import argparse
@@ -22,6 +31,7 @@ import mujoco
 import numpy as np
 from mjlab.tasks.registry import load_env_cfg
 from mjlab.terrains.terrain_generator import TerrainGenerator
+from mjlab_playground.velocity.config.go2w_ledge import ledge_mdp
 
 SIM_DIR = Path.home() / "issac-sim-5/unitree_mujoco/unitree_robots/go2w"
 # Per leg hip, thigh, calf, wheel (FL FR RL RR), the training default pose.
@@ -36,6 +46,7 @@ ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--home", default="bar:0.40", help="<column>:<height>, tile for key 0")
 ap.add_argument("--robot", default="go2w_std_m22.xml")
 ap.add_argument("--out", default=str(SIM_DIR / "scene_climb_train_m22.xml"))
+ap.add_argument("--yaw", type=float, default=0.0, help="extra +-yaw keys on the climbing column")
 args = ap.parse_args()
 
 cfg = load_env_cfg(args.task)
@@ -45,15 +56,29 @@ names = list(gen_cfg.sub_terrains)
 # Record the sub-terrain and difficulty each tile was built with.
 by_id = {id(sub): name for name, sub in gen_cfg.sub_terrains.items()}
 tiles: dict[tuple[int, int], tuple[str, float]] = {}
+drawn_h: dict[tuple[int, int], float] = {}  # row terrains: the jittered height of each tile
 _create = TerrainGenerator._create_terrain_geom
+_row_height = ledge_mdp._row_height
+_last: list[float] = []
+
+
+def _logged_row_height(difficulty, rng, cfg):
+  h = _row_height(difficulty, rng, cfg)
+  _last.append(h)
+  return h
 
 
 def _logged_create(self, spec, world_position, difficulty, cfg, sub_row, sub_col):
   tiles[sub_row, sub_col] = (by_id[id(cfg)], float(difficulty))
-  return _create(self, spec, world_position, difficulty, cfg, sub_row, sub_col)
+  _last.clear()
+  out = _create(self, spec, world_position, difficulty, cfg, sub_row, sub_col)
+  if _last:
+    drawn_h[sub_row, sub_col] = _last[-1]
+  return out
 
 
 TerrainGenerator._create_terrain_geom = _logged_create
+ledge_mdp._row_height = _logged_row_height
 
 spec = mujoco.MjSpec()
 gen = TerrainGenerator(gen_cfg)
@@ -79,16 +104,23 @@ keys = []
 for col in range(ncol):
   for row in range(nrow):
     name, d = tiles[row, col]
-    h = obstacle_h(name, d)
-    label = f"{name}_r{row:02d}" + (f"_h{h:.2f}" if h is not None else f"_d{d:.2f}")
+    h = drawn_h.get((row, col), obstacle_h(name, d))
     o = origins[row, col]
-    keys.append((label, name, h, o))
+    if name == "high_platform" and o[2] < -0.01:  # pit: floor at -2h
+      h = float(-o[2] / 2)
+    label = f"{name}_r{row:02d}" + (f"_h{h:.2f}" if h is not None else f"_d{d:.2f}")
+    keys.append((label, name, h, o, 0.0))
 
 home_name, home_h = args.home.split(":")
 cands = [k for k in keys if k[1] == home_name and k[2] is not None]
 home = min(cands, key=lambda k: abs(k[2] - float(home_h)))
 keys.remove(home)
 keys.insert(0, home)
+if args.yaw:
+  for label, name, h, o, _ in list(keys):
+    if name == home_name:
+      for y in (args.yaw, -args.yaw):
+        keys.append((f"{label}_yaw{y:+.0f}", name, h, o, y))
 
 # Pull the terrain's assets and worldbody out of the generated MJCF. In-memory
 # (buffer) textures cannot be written to XML: drop them, materials keep rgba.
@@ -104,10 +136,11 @@ world = root.find("worldbody")
 # looks there, and the GUI's Reset puts the robot at its xml pose (origin).
 shift = -home[3] * np.array([1.0, 1.0, 0.0])
 world.find("body[@name='terrain']").set("pos", " ".join(f"{v:g}" for v in shift))
-keys = [(label, name, h, o + shift) for label, name, h, o in keys]
+keys = [(label, name, h, o + shift, y) for label, name, h, o, y in keys]
 
 scene = ET.Element("mujoco", model="go2w climb training terrain")
 ET.SubElement(scene, "include", file=args.robot)
+ET.SubElement(ET.SubElement(scene, "option"), "flag", multiccd="disable")  # see the docstring
 # meansize: the viewer scales contact points / force arrows by it, and the
 # metre-sized terrain boxes would otherwise blow it up (huge contact discs).
 ET.SubElement(scene, "statistic", center="0 0 0.1", extent="0.8", meansize="0.05")
@@ -137,14 +170,15 @@ ET.SubElement(
 )
 wb.extend(list(world))
 kf = ET.SubElement(scene, "keyframe")
-for label, _, _, o in keys:
-  q = f"{o[0]:.3f} {o[1]:.3f} {o[2] + BASE_Z:.3f} 1 0 0 0 " + " ".join([LEG_Q] * 4)
+for label, _, _, o, y in keys:
+  c, s_ = np.cos(np.radians(y) / 2), np.sin(np.radians(y) / 2)
+  q = f"{o[0]:.3f} {o[1]:.3f} {o[2] + BASE_Z:.3f} {c:.6f} 0 0 {s_:.6f} " + " ".join([LEG_Q] * 4)
   ET.SubElement(kf, "key", name=label, qpos=q)
 
 ET.indent(scene, space="  ")
 lines = [
   f"  {i:3d}  {label}   x {o[0]:7.2f}  y {o[1]:7.2f}  z {o[2]:5.2f}"
-  for i, (label, _, _, o) in enumerate(keys)
+  for i, (label, _, _, o, _) in enumerate(keys)
 ]
 header = (
   f"<!-- Generated by mjlab_playground tools/export_sim2sim_terrain.py\n"
@@ -167,6 +201,8 @@ print(
 )
 print(f"key 0 = {keys[0][0]}")
 for col in range(ncol):
-  hs = [obstacle_h(*tiles[r, col]) for r in range(nrow)]
+  hs = [drawn_h.get((r, col), obstacle_h(*tiles[r, col])) for r in range(nrow)]
+  if names[col] == "high_platform" and origins[0, col, 2] < -0.01:
+    hs = [float(-origins[r, col, 2] / 2) for r in range(nrow)]
   rng = f"h {hs[0]:.2f}..{hs[-1]:.2f} m" if hs[0] is not None else "no height"
   print(f"  col {col} {names[col]:22s} {rng}")

@@ -29,7 +29,7 @@ start); success = more than 0.5 m past the bar's far face and back on the
 floor (base z < 0.55 m); fall = tilt > 80 deg at any time.
 
 usage: python tools/climb_sim2sim_cpu.py <task> <run_glob>@<iter>
-env:   H ("0.3,0.4,0.45,0.5")  VX (0.5)  T (12 s)  YAW_DEG (0, initial yaw)  OUT (mp4 of the last height, optional)
+env:   H ("0.3,0.4,0.45,0.5")  VX (0.5)  T (12 s)  YAW_DEG (0, initial yaw on top of ANGLE)  ANGLE_DEG (0, approach angle, held heading)  OUT (mp4 of the last height, optional)
        BAR (0)  WIDTH (0.40)
 """
 
@@ -53,7 +53,9 @@ gb.DEVICE = "cpu"
 HS = [float(x) for x in os.environ.get("H", "0.3,0.4,0.45,0.5").split(",")]
 VX = float(os.environ.get("VX", "0.5"))
 T = float(os.environ.get("T", "12"))
-YAW0 = math.radians(float(os.environ.get("YAW_DEG", "0")))
+# ANGLE_DEG: approach angle off square, held as the heading target (0 = square on).
+ANGLE = math.radians(float(os.environ.get("ANGLE_DEG", "0")))
+YAW0 = ANGLE + math.radians(float(os.environ.get("YAW_DEG", "0")))
 OUT = os.environ.get("OUT")
 BAR = os.environ.get("BAR", "0") == "1"
 WIDTH = float(os.environ.get("WIDTH", "0.40"))
@@ -68,6 +70,8 @@ LOGS = {
   "Playground-Velocity-Climb-Blind-DC-H65-FlatPose-Bar-Unitree-Go2W": "playground_go2w_climb_blind_velocity",
   "Playground-Velocity-Climb-Blind-DC-H65-FlatPose-Bar2-Unitree-Go2W": "playground_go2w_climb_blind_velocity",
   "Playground-Velocity-Climb-Blind-DC-H65-FlatPose-Bar2-Stop-Unitree-Go2W": "playground_go2w_climb_blind_velocity",
+  "Playground-Velocity-Climb-Blind-DC-H65-FlatPose-Bar2-Angle45-Unitree-Go2W": "playground_go2w_climb_blind_velocity",
+  "Playground-Velocity-Climb-Blind-DC-H65-FlatPose-Bar2-Angle30-Unitree-Go2W": "playground_go2w_climb_blind_velocity",
   "Playground-Velocity-Climb-DC-H65-FlatPose-Bar-Unitree-Go2W": "playground_go2w_climb_velocity",
   "Playground-Velocity-Climb-DC-H65-FlatPose-Bar2-Unitree-Go2W": "playground_go2w_climb_velocity",
   "Playground-Velocity-Climb-Blind-DC-H65-FlatPose-TrunkTerm-Unitree-Go2W": "playground_go2w_climb_blind_velocity",
@@ -183,7 +187,7 @@ def observe(d, last_action, hist):
   R = d.xmat[base].reshape(3, 3)
   fwd = R[:, 0]
   yaw = math.atan2(fwd[1], fwd[0])
-  wz = float(np.clip(0.5 * math.atan2(math.sin(-yaw), math.cos(-yaw)), -1.0, 1.0))
+  wz = float(np.clip(0.5 * math.atan2(math.sin(ANGLE - yaw), math.cos(ANGLE - yaw)), -1.0, 1.0))
   jp = d.qpos[qadr] - default
   jp[12:] = 0.0
   terms = [
