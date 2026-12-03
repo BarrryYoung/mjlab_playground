@@ -744,4 +744,5 @@ class diagonal_gait_v2:
       ("dgv2_union_s", self.union * dt, stepping),
     ):
       log[f"Metrics/{name}"] = (value * mask).sum() / mask.sum().clamp(min=1)
+    self.last_gait = gait  # trot score of every env, for subclasses
     return balance * straight + gait * stepping

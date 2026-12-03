@@ -143,7 +143,7 @@ class BucketVelocityCommand(UniformVelocityCommand):
   def __init__(self, cfg: BucketVelocityCommandCfg, env) -> None:
     total = sum(cfg.p.values())
     assert abs(total - 1.0) < 1e-6, f"bucket probabilities sum to {total}, not 1"
-    assert set(cfg.p) == set(BUCKETS), f"buckets must be {BUCKETS}"
+    assert set(cfg.p) in (set(BUCKETS), set(ALL_BUCKETS)), f"buckets must be {ALL_BUCKETS}"
     assert not cfg.heading_command and cfg.init_velocity_prob == 0.0
     super().__init__(cfg, env)
     self.bucket = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -152,7 +152,7 @@ class BucketVelocityCommand(UniformVelocityCommand):
     cfg = self.cfg
     n = len(env_ids)
     dev = self.device
-    probs = torch.tensor([cfg.p[b] for b in BUCKETS], device=dev)
+    probs = torch.tensor([cfg.p.get(b, 0.0) for b in ALL_BUCKETS], device=dev)
     bucket = torch.bucketize(
       torch.rand(n, device=dev), probs.cumsum(0)[:-1], right=True
     )
@@ -163,6 +163,10 @@ class BucketVelocityCommand(UniformVelocityCommand):
       [torch.empty(n, device=dev).uniform_(lo, hi) for lo, hi in ranges], dim=1
     )
     sign = torch.where(torch.rand(n, device=dev) < 0.5, -1.0, 1.0)
+    if cfg.vx_forward_prob != 0.5:  # skip the extra draw at the default (same RNG stream)
+      m = bucket == BUCKETS.index("vx")
+      fwd = torch.rand(n, device=dev) < cfg.vx_forward_prob
+      sign = torch.where(m, torch.where(fwd, 1.0, -1.0), sign)
     u = torch.rand(n, device=dev)
 
     # Single-axis buckets: which axis, and the speed band it is drawn from.
@@ -186,6 +190,17 @@ class BucketVelocityCommand(UniformVelocityCommand):
     if cfg.deadzone > 0.0:
       cmd = torch.where(cmd.abs() < cfg.deadzone, 0.0, cmd)
 
+    if cfg.p.get("long", 0.0) > 0.0:
+      # long: vx only, random sign 1:1, |vx| in long_speed, held to the episode end.
+      m = bucket == ALL_BUCKETS.index("long")
+      k = int(m.sum())
+      if k:
+        lv = torch.empty(k, device=dev).uniform_(*cfg.long_speed)
+        ls = torch.where(torch.rand(k, device=dev) < 0.5, -1.0, 1.0)
+        cmd[m] = 0.0
+        cmd[m, 0] = ls * lv
+        self.time_left[env_ids[m]] = 1e9
+
     self.vel_command_b[env_ids] = cmd
     self.is_standing_env[env_ids] = bucket == BUCKETS.index("standing")
     self.is_heading_env[env_ids] = False
@@ -195,6 +210,8 @@ class BucketVelocityCommand(UniformVelocityCommand):
 
 
 BUCKETS = ("standing", "vx", "vy", "wz", "slow", "combo")
+# Optional extra bucket, appended last so tasks without it draw exactly as before.
+ALL_BUCKETS = BUCKETS + ("long",)
 
 
 @dataclass(kw_only=True)
@@ -211,6 +228,10 @@ class BucketVelocityCommandCfg(UniformVelocityCommandCfg):
   )
   # Slow single-axis band; its top is also where the normal single-axis band starts.
   slow_speed: tuple[float, float] = (0.05, 0.3)
+  # vx bucket only: probability the command is forward (+vx). 0.5 = random sign.
+  vx_forward_prob: float = 0.5
+  # "long" bucket (optional key in p): |vx| band, no resample until the episode ends.
+  long_speed: tuple[float, float] = (0.8, 1.0)
   # Per-axis deadzone: |v| below it is set to 0, as a joystick deadzone on the
   # robot would. 0 keeps every sampled value.
   deadzone: float = 0.0
