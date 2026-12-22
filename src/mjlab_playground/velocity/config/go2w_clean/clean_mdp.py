@@ -96,6 +96,9 @@ class clean_diagonal_gait(rough_mdp.diagonal_gait_v2_vxstep):
     )
     dense_diag = (a_up | b_up).float() * q_air
     blended = a * (0.5 * self.last_gait + 0.5 * dense_diag) + (1.0 - a) * end
+    step_m = steer > kw.get("straight_threshold", 1e-3)
+    step_blended = (1.0 - 0.5 * a) * out + (0.5 * a) * dense_diag
+    out = torch.where(step_m, step_blended, out)
     return torch.where(vxm, blended, out)
 
 
@@ -570,6 +573,7 @@ class variable_posture_terrain(mdp.variable_posture):
     rolling_terrains: tuple[str, ...] | None = None,
     walking_terrains: tuple[str, ...] | None = ("flat",),
     stair_walk_scale: float = 0.15,
+    roll_blend: float = 1.0,
   ) -> torch.Tensor:
     del std_standing, std_walking, std_running, std_rolling
     asset = env.scene[asset_cfg.name]
@@ -584,7 +588,8 @@ class variable_posture_terrain(mdp.variable_posture):
       s_steer = torch.where(terrain_in(env, rolling_terrains), s_steer, torch.ones_like(s_steer))
     s_steer = s_steer.unsqueeze(1)
     move_std = torch.where((total_speed >= running_threshold).unsqueeze(1), self.std_running, self.std_walking)
-    active_std = self.std_rolling + (move_std - self.std_rolling) * s_steer
+    eff_rolling = self.std_walking + (self.std_rolling - self.std_walking) * roll_blend
+    active_std = eff_rolling + (move_std - eff_rolling) * s_steer
     std = torch.where((total_speed < walking_threshold).unsqueeze(1), self.std_standing, active_std)
     current_joint_pos = asset.data.joint_pos[:, asset_cfg.joint_ids]
     desired_joint_pos = self.default_joint_pos[:, asset_cfg.joint_ids]
@@ -872,10 +877,11 @@ def clean_flat_curriculum(
         _lerp(2.2, 5.4, sb),
         {"std": _lerp(0.45, 0.24, sb), "l1_ratio": _lerp(0.0, 0.45, sb)},
       ),
-      ("pose", _lerp(1.0, 1.25, sb), {}),
+      ("pose", _lerp(1.0, 1.25, sb), {"roll_blend": _lerp(0.0, 1.0, sb)}),
+      ("dgv2", _lerp(0.85, 0.6, sb), {}),
       ("foot_swing_clearance", _lerp(-0.9, -2.9, sb), {"target_clearance": _lerp(0.056, 0.068, sb)}),
-      ("smooth_hip_guard", _lerp(-4.0, -30.0, sb), {}),
-      ("hip_thermal", _lerp(-0.005, -0.055, sb), {}),
+      ("smooth_hip_guard", _lerp(-2.0, -30.0, sb), {"in_tol_straight": _lerp(0.015, 0.0, sb)}),
+      ("hip_thermal", _lerp(-0.0005, -0.055, sb), {}),
       ("hip_unload_step", _lerp(2.5, 2.8, sb), {}),
     )
     for name, w, p_upd in updates:

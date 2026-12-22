@@ -421,11 +421,12 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         },
         "walking_threshold": 0.05,
         "running_threshold": 1.5,
+        "roll_blend": 1.0 if final else 0.0,
       },
     ),
     "dgv2": RewardTermCfg(
       func=clean_mdp.clean_diagonal_gait,
-      weight=0.6,
+      weight=0.6 if final else 0.85,
       params={
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
@@ -471,15 +472,15 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "hip_thermal": RewardTermCfg(
       func=clean_mdp.hip_thermal_excess,
-      weight=-0.055 if final else -0.005,
+      weight=-0.055 if final else -0.0005,
       params={"command_name": "twist", "hip_coeff": 0.53, "limit_w": 1.0, "step_threshold": 0.05},
     ),
     "smooth_hip_guard": RewardTermCfg(
       func=clean_mdp.smooth_hip_guard,
-      weight=-30.0 if final else -4.0,
+      weight=-30.0 if final else -2.0,
       params={
         "command_name": "twist",
-        "in_tol_straight": 0.0,
+        "in_tol_straight": 0.0 if final else 0.015,
         "in_tol_turn": 0.122,
         "in_turn_boost": 4.5,
         "out_tol_front": 0.025,
@@ -639,6 +640,7 @@ def unitree_go2w_rough_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
       "walking_terrains": _CONTINUOUS_TERRAINS,
       "rolling_terrains": ("flat",),
       "stair_walk_scale": 0.15,
+      "roll_blend": 1.0,
     },
   )
   r["dgv2"] = replace(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import gzip
 import json
 from pathlib import Path
 import re
@@ -21,7 +22,7 @@ SKILL_SCRIPTS = Path(
   "ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/"
   "config/skills/go2w-eval-closed-loop/scripts"
 )
-EVAL_URL = "http://10.50.1.23:8770"
+EVAL_URL = "https://training-platform.rsiawp.evox-ai.cn"
 EVAL_CODE = "/home/barry/debug/go2w-training-platform-local/代码/go2w_terrain_learning"
 ROUGH_BASE_EN5E4 = "a66463bed7e641dfb88fd5e833465fcc"
 ROUGH_REF_V8H = "06528e3cc2314b1f81757e6afaa18a6a"
@@ -29,14 +30,35 @@ FLAT_BASE_EN5E4 = "50251097fa2e45e7acf927fe1c0a5996"
 _STEP_RE = re.compile(r"model_(\d+)\.pt$")
 
 
-def _get_json(url: str, timeout: float = 30.0):
-  with urllib.request.urlopen(url, timeout=timeout) as r:
-    return json.loads(r.read().decode("utf-8"))
+_CACHED_TOKEN: str = ""
+
+
+def _get_json(url: str, timeout: float = 30.0, token: str = ""):
+  global _CACHED_TOKEN
+  headers = {"Accept-Encoding": "gzip"}
+  if not token and ("/api/" in url or "/evaluation/" in url) and not url.endswith("/api/config"):
+    if not _CACHED_TOKEN:
+      try:
+        cfg = _get_json(f"{EVAL_URL}/api/config", timeout=10.0)
+        _CACHED_TOKEN = cfg.get("token", "")
+      except Exception:
+        pass
+    token = _CACHED_TOKEN
+  if token:
+    headers["X-Console-Token"] = token
+  req = urllib.request.Request(url, headers=headers)
+  with urllib.request.urlopen(req, timeout=timeout) as r:
+    raw = r.read()
+    if r.headers.get("Content-Encoding", "").lower() == "gzip":
+      raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
 
 
 def _post_json(path: str, payload: dict, timeout: float = 60.0):
+  global _CACHED_TOKEN
   cfg = _get_json(f"{EVAL_URL}/api/config", timeout=10.0)
   token = cfg.get("token", "")
+  _CACHED_TOKEN = token
   req = urllib.request.Request(
     f"{EVAL_URL}{path}",
     data=json.dumps(payload).encode("utf-8"),
@@ -136,6 +158,8 @@ def cmd_check_gait(args: argparse.Namespace) -> int:
     )
     env_cfg.observations["critic"].terms.pop("height_scan", None)
     env_cfg.observations["critic"].terms.pop("heading_err", None)
+    env_cfg.observations["critic"].terms.pop("dgv2", None)
+    env_cfg.observations["critic"].terms.pop("hip_unload", None)
     # Remove rough-only reward terms that depend on terrain_scan / touch sensors
     for rk in ("non_wheel_contact", "heading_drift", "dgv2", "hip_thermal", "smooth_hip_guard", "hip_unload_step"):
       env_cfg.rewards.pop(rk, None)
@@ -234,22 +258,48 @@ def cmd_check_gait(args: argparse.Namespace) -> int:
   return 0
 
 
+def _post_bytes(path: str, data: bytes, token: str, timeout: float = 180.0):
+  req = urllib.request.Request(
+    f"{EVAL_URL}{path}",
+    data=data,
+    headers={"Content-Type": "application/octet-stream", "X-Console-Token": token},
+    method="POST",
+  )
+  with urllib.request.urlopen(req, timeout=timeout) as r:
+    return r.read()
+
+
 def cmd_eval_job(args: argparse.Namespace) -> int:
+  import urllib.parse
   sys.path.insert(0, EVAL_CODE)
   from collections import defaultdict
   from go2w_terrain_learning import holdout_rough_beta as rb
   from go2w_terrain_learning.live_monitor import compute_scorecard_from_summary, compute_diff_vs_base
 
-  # 1. Collect package on Eval server
-  col = _post_json("/api/evaluation/collect", {
-    "path": args.remote_dir,
-    "all_models": False,
-    "selected_models": [args.ckpt_name],
-    "robot_type": args.robot_type,
-  })
+  # 1. Upload local directory via HTTPS cloud API, or collect remote path on Eval host.
+  local_dir = Path(args.remote_dir).expanduser()
+  if local_dir.is_dir() and (local_dir / "params" / "env.yaml").is_file():
+    token = _get_json(f"{EVAL_URL}/api/config", timeout=15.0).get("token", "")
+    uid = _post_json("/api/evaluation/uploads", {}, timeout=30.0)["id"]
+    for rel in ("params/env.yaml", "params/agent.yaml", args.ckpt_name):
+      p = local_dir / rel
+      q = urllib.parse.urlencode({"path": rel})
+      _post_bytes(f"/api/evaluation/uploads/{uid}/file?{q}", p.read_bytes(), token)
+    col = _post_json(f"/api/evaluation/uploads/{uid}/finish", {
+      "robot_type": args.robot_type,
+      "selected_models": [args.ckpt_name],
+    }, timeout=60.0)
+  else:
+    col = _post_json("/api/evaluation/collect", {
+      "path": args.remote_dir,
+      "all_models": False,
+      "selected_models": [args.ckpt_name],
+      "robot_type": args.robot_type,
+    })
   pkg_id = col["id"]
   model_id = col["models"][0]["id"]
   name = args.name or f"{Path(args.remote_dir).name}_{args.ckpt_name} · {args.suite}"
+  assert len(name) <= 80, f"Eval job name exceeds 80 chars ({len(name)}): {name}"
   job = _post_json("/api/evaluation/jobs", {
     "package_id": pkg_id,
     "model_ids": [model_id],
@@ -292,31 +342,42 @@ def cmd_eval_job(args: argparse.Namespace) -> int:
       return tot, pas
 
     tot_c, pas_c = _terrain_stats(summary)
-    b_sum = _get_json(f"{EVAL_URL}/evaluation/jobs/{ROUGH_BASE_EN5E4}/summary.json", timeout=60.0)
-    v_sum = _get_json(f"{EVAL_URL}/evaluation/jobs/{ROUGH_REF_V8H}/summary.json", timeout=60.0)
-    tot_b, pas_b = _terrain_stats(b_sum)
-    tot_v, pas_v = _terrain_stats(v_sum)
     ov_c = 100.0 * sum(pas_c.values()) / max(sum(tot_c.values()), 1)
-    ov_b = 100.0 * sum(pas_b.values()) / max(sum(tot_b.values()), 1)
-    ov_v = 100.0 * sum(pas_v.values()) / max(sum(tot_v.values()), 1)
-    print(f"\n=== ROUGH OVERALL: {ov_c:.1f}% (vs en5e4 {ov_b:.1f}% [{ov_c-ov_b:+.1f}pp], vs V8h {ov_v:.1f}% [{ov_c-ov_v:+.1f}pp]) ===")
-    for g in sorted(tot_c):
-      rc = 100.0 * pas_c[g] / max(tot_c[g], 1)
-      rb_ = 100.0 * pas_b[g] / max(tot_b[g], 1)
-      rv = 100.0 * pas_v[g] / max(tot_v[g], 1)
-      print(f"  {g:18s}: {rc:5.1f}% ({pas_c[g]:4d}/{tot_c[g]:4d}) | en5e4 {rb_:5.1f}% ({rc-rb_:+5.1f}) | V8h {rv:5.1f}% ({rc-rv:+5.1f})")
+    try:
+      b_sum = _get_json(f"{EVAL_URL}/evaluation/jobs/{ROUGH_BASE_EN5E4}/summary.json", timeout=60.0)
+      v_sum = _get_json(f"{EVAL_URL}/evaluation/jobs/{ROUGH_REF_V8H}/summary.json", timeout=60.0)
+      tot_b, pas_b = _terrain_stats(b_sum)
+      tot_v, pas_v = _terrain_stats(v_sum)
+      ov_b = 100.0 * sum(pas_b.values()) / max(sum(tot_b.values()), 1)
+      ov_v = 100.0 * sum(pas_v.values()) / max(sum(tot_v.values()), 1)
+      print(f"\n=== ROUGH OVERALL: {ov_c:.1f}% (vs en5e4 {ov_b:.1f}% [{ov_c-ov_b:+.1f}pp], vs V8h {ov_v:.1f}% [{ov_c-ov_v:+.1f}pp]) ===")
+      for g in sorted(tot_c):
+        rc = 100.0 * pas_c[g] / max(tot_c[g], 1)
+        rb_ = 100.0 * pas_b[g] / max(tot_b[g], 1)
+        rv = 100.0 * pas_v[g] / max(tot_v[g], 1)
+        print(f"  {g:18s}: {rc:5.1f}% ({pas_c[g]:4d}/{tot_c[g]:4d}) | en5e4 {rb_:5.1f}% ({rc-rb_:+5.1f}) | V8h {rv:5.1f}% ({rc-rv:+5.1f})")
+    except Exception as exc:
+      print(f"\n=== ROUGH OVERALL: {ov_c:.1f}% ({sum(pas_c.values())}/{sum(tot_c.values())}) [baselines unavailable: {exc}] ===")
+      for g in sorted(tot_c):
+        rc = 100.0 * pas_c[g] / max(tot_c[g], 1)
+        print(f"  {g:18s}: {rc:5.1f}% ({pas_c[g]:4d}/{tot_c[g]:4d})")
     sc_flat = compute_scorecard_from_summary(summary)
     print(f"=== FLAT SLICE IN ROUGH: overall={sc_flat['overall']['rate']}% hip_heat={sc_flat['hip_heat']['max_mean_w']}W ===")
     for c in sc_flat["criteria"]:
       print(f"  {c['key']:22s}: {c['rate']}% ({c['pass']}/{c['total']})")
   else:
     sc = compute_scorecard_from_summary(summary)
-    b_sum = _get_json(f"{EVAL_URL}/evaluation/jobs/{FLAT_BASE_EN5E4}/summary.json", timeout=60.0)
-    sc_b = compute_scorecard_from_summary(b_sum)
-    diff = compute_diff_vs_base(sc, sc_b)
-    print(f"\n=== FLAT OVERALL: {diff['overall_cand']}% (vs en5e4 {diff['overall_base']}%, {diff['overall_delta']:+.1f}pp) hip_heat={diff['hip_heat_cand_w']}W ===")
-    for row in diff["criteria"]:
-      print(f"  {row['key']:22s}: {row['cand_rate']}% (base {row['base_rate']}%, delta {row['delta']:+.1f})")
+    try:
+      b_sum = _get_json(f"{EVAL_URL}/evaluation/jobs/{FLAT_BASE_EN5E4}/summary.json", timeout=60.0)
+      sc_b = compute_scorecard_from_summary(b_sum)
+      diff = compute_diff_vs_base(sc, sc_b)
+      print(f"\n=== FLAT OVERALL: {diff['overall_cand']}% (vs en5e4 {diff['overall_base']}%, {diff['overall_delta']:+.1f}pp) hip_heat={diff['hip_heat_cand_w']}W ===")
+      for row in diff["criteria"]:
+        print(f"  {row['key']:22s}: {row['cand_rate']}% (base {row['base_rate']}%, delta {row['delta']:+.1f})")
+    except Exception as exc:
+      print(f"\n=== FLAT OVERALL: {sc['overall']['rate']}% ({sc['overall']['pass']}/{sc['overall']['total']}) hip_heat={sc['hip_heat']['max_mean_w']}W [baseline unavailable: {exc}] ===")
+      for c in sc["criteria"]:
+        print(f"  {c['key']:22s}: {c['rate']}% ({c['pass']}/{c['total']})")
   return 0
 
 
