@@ -53,8 +53,13 @@ def track_angular_velocity_scaled(
   command_name: str,
   cmd_scaled: bool = False,
   std_min: float = 0.05,
+  xy_std: float | None = None,
 ) -> torch.Tensor:
-  """mjlab's track_angular_velocity (no heading); std shrinks with |wz cmd|."""
+  """mjlab's track_angular_velocity (no heading); std shrinks with |wz cmd|.
+
+  When ``xy_std`` is set, decouples roll/pitch angular-velocity damping from the
+  tight yaw ``std`` so stepping/leaning during fast turns does not crush yaw reward.
+  """
   asset = env.scene["robot"]
   command = env.command_manager.get_command(command_name)
   assert command is not None, f"Command '{command_name}' not found."
@@ -62,7 +67,8 @@ def track_angular_velocity_scaled(
   z_error = torch.square(command[:, 2] - actual[:, 2])
   xy_error = torch.sum(torch.square(actual[:, :2]), dim=1)
   s = _scaled_std(command[:, 2].abs(), std, cmd_scaled, std_min)
-  return torch.exp(-z_error / s**2 - xy_error / std**2)
+  s_xy = std if xy_std is None else xy_std
+  return torch.exp(-z_error / s**2 - xy_error / s_xy**2)
 
 
 def stand_still_wheel_vel_exp(

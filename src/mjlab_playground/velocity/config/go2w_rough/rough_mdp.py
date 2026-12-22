@@ -208,23 +208,23 @@ def track_linear_velocity_terrain(
   full_terrains: tuple[str, ...] = ("flat",),
   cmd_scaled: bool = False,
   std_min: float = 0.05,
+  scaled_terrains: tuple[str, ...] | None = None,
 ) -> torch.Tensor:
-  """track_linear_velocity_scaled, with the vertical speed error and the
-  command-scaled std only on ``full_terrains``. On stairs, slopes and rough
-  ground the base has to move up and down; charging the world z error there
-  costs the term while the robot is climbing, the same way roll / pitch rates
-  do in the angular term. And the heading command writes wz every step, mostly
-  small: a std scaled down to 0.1 there makes the tolerance far tighter than on
-  flat, so those columns keep the fixed std."""
+  """track_linear_velocity_scaled, with the vertical speed error on ``full_terrains``
+  and command-scaled std on ``scaled_terrains`` (defaults to ``full_terrains``).
+  On stairs, slopes and rough ground the base moves up and down so world/body z error
+  is only charged on ``full_terrains``; meanwhile setting ``scaled_terrains`` to include
+  rough/slopes keeps tight std_min precision for standing (vx=0) and low-speed control."""
   asset = env.scene["robot"]
   command = env.command_manager.get_command(command_name)
   assert command is not None, f"Command '{command_name}' not found."
   full = terrain_in(env, full_terrains)
+  scaled = full if scaled_terrains is None else terrain_in(env, scaled_terrains)
   actual = asset.data.root_link_lin_vel_b
   xy_error = torch.sum(torch.square(command[:, :2] - actual[:, :2]), dim=1)
   z_error = torch.square(actual[:, 2]) * full.float()
   s = torch.where(
-    full, _scaled_std(command[:, :2].norm(dim=1), std, cmd_scaled, std_min), std
+    scaled, _scaled_std(command[:, :2].norm(dim=1), std, cmd_scaled, std_min), std
   )
   return torch.exp(-xy_error / s**2 - z_error / std**2)
 
@@ -279,22 +279,20 @@ def track_angular_velocity_terrain(
   full_terrains: tuple[str, ...] = ("flat",),
   cmd_scaled: bool = False,
   std_min: float = 0.05,
+  scaled_terrains: tuple[str, ...] | None = None,
 ) -> torch.Tensor:
-  """track_angular_velocity_scaled, with the roll / pitch rate part and the
-  command-scaled std only on ``full_terrains``. Elsewhere only the yaw rate
-  error is scored: on stairs, slopes and rough ground the body has to rock, and
-  charging it there cost the term ~0.4 of its 1.0 while the yaw rate itself was
-  tracked. The heading controller's wz is small most of the time, so a scaled
-  std would sit at std_min 0.1 there; those columns keep the fixed std."""
+  """track_angular_velocity_scaled, with the roll / pitch rate part on ``full_terrains``
+  and command-scaled std on ``scaled_terrains`` (defaults to ``full_terrains``)."""
   asset = env.scene["robot"]
   command = env.command_manager.get_command(command_name)
   assert command is not None, f"Command '{command_name}' not found."
   full = terrain_in(env, full_terrains)
+  scaled = full if scaled_terrains is None else terrain_in(env, scaled_terrains)
   actual = asset.data.root_link_ang_vel_b
   z_error = torch.square(command[:, 2] - actual[:, 2])
   xy_error = torch.sum(torch.square(actual[:, :2]), dim=1)
   xy_error = xy_error * full.float()
-  s = torch.where(full, _scaled_std(command[:, 2].abs(), std, cmd_scaled, std_min), std)
+  s = torch.where(scaled, _scaled_std(command[:, 2].abs(), std, cmd_scaled, std_min), std)
   return torch.exp(-z_error / s**2 - xy_error / std**2)
 
 
@@ -494,12 +492,23 @@ class diagonal_gait_v2_lift_gated(diagonal_gait_v2):
 
 
 def vx_step_alpha(
-  env: ManagerBasedRlEnv, alpha0: float, alpha1: float, ramp_start: int, ramp_end: int
+  env: ManagerBasedRlEnv,
+  alpha0: float,
+  alpha1: float,
+  ramp_start: int,
+  ramp_end: int,
+  relative: bool = False,
 ) -> float:
   """Linear schedule on env.common_step_counter (env steps; 24 per PPO iteration),
-  alpha0 before ramp_start, alpha1 after ramp_end. The counter restarts at 0 in a
-  resumed run, so ramp_* count from the start of that run."""
+  alpha0 before ramp_start, alpha1 after ramp_end. When ``relative=True``, counts
+  steps elapsed since this process started (so resume does not skip the ramp)."""
   t = env.common_step_counter
+  if relative:
+    t0 = getattr(env, "_run_step_t0", None)
+    if t0 is None:
+      t0 = t
+      env._run_step_t0 = t0
+    t = t - t0
   if ramp_end <= ramp_start:
     return alpha1 if t >= ramp_end else alpha0
   f = min(max((t - ramp_start) / (ramp_end - ramp_start), 0.0), 1.0)
@@ -526,6 +535,7 @@ class diagonal_gait_v2_vxstep(diagonal_gait_v2_lift_gated):
     ramp_start: int = 0,
     ramp_end: int = 0,
     end_mode: str = "lift",
+    relative_step: bool = False,
     **kw,
   ):
     out = super().__call__(env, **kw)
@@ -533,7 +543,7 @@ class diagonal_gait_v2_vxstep(diagonal_gait_v2_lift_gated):
     assert cmd is not None
     steer = cmd[:, 1].abs() + cmd[:, 2].abs()
     vxm = (steer <= kw.get("straight_threshold", 1e-3)) & (cmd[:, 0].abs() >= vx_step_min)
-    a = vx_step_alpha(env, alpha0, alpha1, ramp_start, ramp_end)
+    a = vx_step_alpha(env, alpha0, alpha1, ramp_start, ramp_end, relative=relative_step)
     assert end_mode in ("lift", "free"), end_mode
     end = out if end_mode == "lift" else torch.zeros_like(out)
     r = torch.where(vxm, a * self.last_gait + (1.0 - a) * end, out)
@@ -561,6 +571,7 @@ class feet_swing_clearance_vxstep(feet_swing_clearance):
     alpha1: float = 1.0,
     ramp_start: int = 0,
     ramp_end: int = 0,
+    posture_terrains: tuple[str, ...] | None = None,
   ) -> torch.Tensor:
     contact_sensor = env.scene[sensor_name]
     command = env.command_manager.get_command(command_name)
@@ -575,6 +586,8 @@ class feet_swing_clearance_vxstep(feet_swing_clearance):
     a = vx_step_alpha(env, alpha0, alpha1, ramp_start, ramp_end)
     vxm = (steer <= command_threshold) & (command[:, 0].abs() >= vx_step_min)
     active = (steer > command_threshold).float() + a * vxm.float()
+    if posture_terrains is not None:
+      active = active * terrain_in(env, posture_terrains).float()
     error = self.peak_heights / target_clearance - 1.0
     cost = torch.sum(torch.square(error) * first_contact.float(), dim=1) * active
     num_landings = torch.sum(first_contact.float())
@@ -745,6 +758,7 @@ def soft_landing_vx(
   command_name: str,
   straight_threshold: float = 1e-3,
   vx_min: float = 0.2,
+  posture_terrains: tuple[str, ...] | None = None,
 ) -> torch.Tensor:
   """mjlab soft_landing (sum of |F| of wheels touching down this step) only on vx-only
   driving (12-03: the ungated term cost lateral tracking, vy error .019 -> .029 and W4
@@ -754,7 +768,10 @@ def soft_landing_vx(
 
   cmd = env.command_manager.get_command(command_name)
   assert cmd is not None
-  return soft_landing(env, sensor_name) * _vx_moving(cmd, straight_threshold, vx_min).float()
+  mask = _vx_moving(cmd, straight_threshold, vx_min)
+  if posture_terrains is not None:
+    mask = mask & terrain_in(env, posture_terrains)
+  return soft_landing(env, sensor_name) * mask.float()
 
 
 def action_rate_vx(
@@ -823,6 +840,7 @@ class diag_swing_vxstep:
     alpha1: float = 1.0,
     ramp_start: int = 0,
     ramp_end: int = 0,
+    relative_step: bool = False,
   ) -> torch.Tensor:
     cmd = env.command_manager.get_command(command_name)
     assert cmd is not None
@@ -837,7 +855,7 @@ class diag_swing_vxstep:
     q = torch.where(t > target_air, torch.exp(-torch.square((t - target_air) / air_sigma)), 1.0)
     state = (a_up | b_up).float() * q
     m = _vx_moving(cmd, straight_threshold, vx_step_min)
-    al = vx_step_alpha(env, alpha0, alpha1, ramp_start, ramp_end)
+    al = vx_step_alpha(env, alpha0, alpha1, ramp_start, ramp_end, relative=relative_step)
     mf = m.float()
     env.extras["log"]["Metrics/diag_swing_vx"] = (state * mf).sum() / mf.sum().clamp(min=1)
     return state * mf * al
@@ -1003,6 +1021,7 @@ class thigh_zone:
     backward_scale: float,
     step_threshold: float,
     asset_name: str = "robot",
+    posture_terrains: tuple[str, ...] | None = None,
   ) -> torch.Tensor:
     asset = env.scene[asset_name]
     dev = (
@@ -1016,6 +1035,8 @@ class thigh_zone:
     cmd = env.command_manager.get_command(command_name)
     assert cmd is not None, f"Command '{command_name}' not found."
     on = (cmd[:, 1].abs() + cmd[:, 2].abs()) < step_threshold
+    if posture_terrains is not None:
+      on = on & terrain_in(env, posture_terrains)
     log = env.extras["log"]
     log["Metrics/thigh_dev_absmax_deg"] = torch.rad2deg(dev.abs().max(1).values).mean()
     return cost * on.float()
@@ -1717,13 +1738,27 @@ class diag_step_trig:
     to_sigma: float = 0.0,
     tr_dead: float = 0.0,
     tr_sigma: float = 0.0,
+    trig_ramp_start: int = 0,
+    trig_ramp_end: int = 0,
+    additive_bonus: bool = False,
+    posture_terrains: tuple[str, ...] | None = None,
+    h_dense_max_owed_s: float = 0.0,
+    outward_only: bool = False,
+    max_idle_s: float = 0.0,
   ) -> torch.Tensor:
     cmd = env.command_manager.get_command(command_name)
     assert cmd is not None
     m = _vx_moving(cmd, straight_threshold, vx_step_min)
+    if posture_terrains is not None:
+      m = m & terrain_in(env, posture_terrains)
     robot = env.scene["robot"]
     q = robot.data.joint_pos[:, self.hip] - robot.data.default_joint_pos[:, self.hip]
-    devd = torch.rad2deg(q.abs())  # (N, 2): RR, RL
+    if outward_only:
+      # RR has side -1, RL has side +1: positive = splayed outward; inward tuck counts as 0 deg.
+      side = torch.tensor([-1.0, 1.0], device=q.device)
+      devd = torch.rad2deg(torch.clamp(side * q, min=0.0))  # (N, 2): RR, RL outward splay
+    else:
+      devd = torch.rad2deg(q.abs())  # (N, 2): RR, RL
     data = env.scene[sensor_name].data
     up = data.found == 0
     air = data.current_air_time
@@ -1734,12 +1769,24 @@ class diag_step_trig:
     self.since = self.since + self.step_dt
     self.down_t = torch.where(~up.any(1), self.down_t + self.step_dt, torch.zeros_like(self.down_t))
     over = devd.max(1).values >= per_leg_deg if per_leg_deg > 0.0 else devd.sum(1) >= sum_deg
+    if max_idle_s > 0.0:
+      over = over | (self.since >= max_idle_s)
+    if h_dense_pair_s > 0.0:
+      other = 1 - self.last
+      pair_due = (
+        (self.since >= min_gap_s)
+        & (self.since <= h_dense_pair_s)
+        & (self.since_d[self.rows, other] >= max(h_dense_gap_s, gap_diag_s))
+      )
+      over = over | pair_due
     trig = m & ~self.owed & over & (self.since >= min_gap_s) & (self.down_t >= settle_s)
     pick = torch.where(
       devd[:, 0] > devd[:, 1],
       torch.zeros_like(self.tgt),
       torch.where(devd[:, 1] > devd[:, 0], torch.ones_like(self.tgt), 1 - self.last),
     )
+    if alt_only or h_dense_pair_s > 0.0:
+      pick = torch.where(self.since < 500.0, 1 - self.last, pick)
     self.tgt = torch.where(trig, pick, self.tgt)
     self.owed |= trig
     self.owed_t = torch.where(self.owed & ~trig, self.owed_t + self.step_dt, torch.zeros_like(self.owed_t))
@@ -1808,29 +1855,59 @@ class diag_step_trig:
     self.swung |= self.owed & t_up & (t_air >= min_air)
     leg_dev = devd[self.rows, self.tgt]  # tgt 0 -> RR, 1 -> RL
     done = self.owed & self.swung & all_down & (leg_dev <= done_dev_max)
-    bonus = land_bonus * torch.exp(-torch.square(leg_dev / reset_sigma)) * done.float()
     short = (gap_target_s - self.since).clamp(min=0.0)
-    bonus = bonus * torch.exp(-torch.square(short / gap_sigma_s))
-    if air_q_target > 0.0:  # bonus by how close this step's airtime is to air_q_target (short = less)
-      bonus = bonus * torch.exp(-torch.square((self.max_air - air_q_target).clamp(max=0.0) / air_q_sigma))
-    if gap_diag_s > 0.0:  # no bonus if the same diagonal completed a step within gap_diag_s
-      bonus = bonus * (self.since_d[self.rows, self.tgt] >= gap_diag_s).float()
-    if swing_vmax > 0.0:
-      bonus = bonus * torch.exp(-torch.square((self.peak - swing_vmax).clamp(min=0.0) / swing_vsigma))
     hl = self.zpk - self.z0  # (N, 2) this step's lift of each wheel of the owed diagonal (m)
-    if h_target > 0.0:  # both wheels near h_target and near each other
-      qh = torch.exp(-torch.square((hl - h_target) / h_sigma)).mean(1)
-      qe = torch.exp(-torch.square((hl[:, 0] - hl[:, 1]) / h_eq_sigma))
-      bonus = bonus * qh * qe
-    if to_sigma > 0.0:  # soft takeoff: full bonus only if the legs were unloaded (<= to_dead x mean wheel load) at liftoff
-      bonus = bonus * torch.exp(-torch.square((self.tol - to_dead).clamp(min=0.0) / to_sigma))
-    if tr_sigma > 0.0:  # smooth step: full bonus only if the step's peak thigh/calf torque rate stayed <= tr_dead
-      bonus = bonus * torch.exp(-torch.square((self.trpk - tr_dead).clamp(min=0.0) / tr_sigma))
-      nd = done.float().sum()
-      if nd > 0:
-        env.extras["log"]["Metrics/trig_tau_rate_pk"] = (self.trpk * done.float()).sum() / nd
-    if alt_only:  # no bonus if this diagonal also completed the previous step
-      bonus = bonus * (self.tgt != self.last).float()
+    if additive_bonus:
+      q_reset = torch.exp(-torch.square(leg_dev / reset_sigma))
+      q_air = (
+        torch.exp(-torch.square((self.max_air - air_q_target).clamp(max=0.0) / air_q_sigma))
+        if air_q_target > 0.0
+        else torch.ones_like(q_reset)
+      )
+      if h_target > 0.0:
+        qh = torch.exp(-torch.square((hl - h_target) / h_sigma)).mean(1)
+        qe = torch.exp(-torch.square((hl[:, 0] - hl[:, 1]) / h_eq_sigma))
+      else:
+        qh = torch.ones_like(q_reset)
+        qe = torch.ones_like(q_reset)
+      q_tr = (
+        torch.exp(-torch.square((self.trpk - tr_dead).clamp(min=0.0) / tr_sigma))
+        if tr_sigma > 0.0
+        else torch.ones_like(q_reset)
+      )
+      if tr_sigma > 0.0:
+        nd = done.float().sum()
+        if nd > 0:
+          env.extras["log"]["Metrics/trig_tau_rate_pk"] = (self.trpk * done.float()).sum() / nd
+      qual = 0.25 + 0.20 * q_air + 0.25 * qh + 0.15 * qe + 0.15 * q_tr
+      bonus = land_bonus * q_reset * qual * done.float()
+      bonus = bonus * torch.exp(-torch.square(short / gap_sigma_s))
+      if gap_diag_s > 0.0:
+        bonus = bonus * (self.since_d[self.rows, self.tgt] >= gap_diag_s).float()
+      if alt_only:
+        bonus = bonus * ((self.since >= 500.0) | (self.tgt != self.last)).float()
+    else:
+      bonus = land_bonus * torch.exp(-torch.square(leg_dev / reset_sigma)) * done.float()
+      bonus = bonus * torch.exp(-torch.square(short / gap_sigma_s))
+      if air_q_target > 0.0:  # bonus by how close this step's airtime is to air_q_target (short = less)
+        bonus = bonus * torch.exp(-torch.square((self.max_air - air_q_target).clamp(max=0.0) / air_q_sigma))
+      if gap_diag_s > 0.0:  # no bonus if the same diagonal completed a step within gap_diag_s
+        bonus = bonus * (self.since_d[self.rows, self.tgt] >= gap_diag_s).float()
+      if swing_vmax > 0.0:
+        bonus = bonus * torch.exp(-torch.square((self.peak - swing_vmax).clamp(min=0.0) / swing_vsigma))
+      if h_target > 0.0:  # both wheels near h_target and near each other
+        qh = torch.exp(-torch.square((hl - h_target) / h_sigma)).mean(1)
+        qe = torch.exp(-torch.square((hl[:, 0] - hl[:, 1]) / h_eq_sigma))
+        bonus = bonus * qh * qe
+      if to_sigma > 0.0:  # soft takeoff: full bonus only if the legs were unloaded (<= to_dead x mean wheel load) at liftoff
+        bonus = bonus * torch.exp(-torch.square((self.tol - to_dead).clamp(min=0.0) / to_sigma))
+      if tr_sigma > 0.0:  # smooth step: full bonus only if the step's peak thigh/calf torque rate stayed <= tr_dead
+        bonus = bonus * torch.exp(-torch.square((self.trpk - tr_dead).clamp(min=0.0) / tr_sigma))
+        nd = done.float().sum()
+        if nd > 0:
+          env.extras["log"]["Metrics/trig_tau_rate_pk"] = (self.trpk * done.float()).sum() / nd
+      if alt_only:  # no bonus if this diagonal also completed the previous step
+        bonus = bonus * ((self.since >= 500.0) | (self.tgt != self.last)).float()
 
     not_owed = torch.where(all_down, 1.0, unowed_lift_pay)
     owed_r = torch.where(
@@ -1844,19 +1921,30 @@ class diag_step_trig:
       href = h_dense_peak * (torch.sin(ph) ** 2 if h_dense_shape == "sin2" else torch.sin(ph))
       hd = torch.exp(-torch.square((wz - self.z0 - href) / h_dense_sigma)).mean(1)
       ok = self.owed & t_up
+      if h_dense_max_owed_s > 0.0:  # prevent farming h_dense forever without completing a clean reset step
+        ok = ok & (self.owed_t <= h_dense_max_owed_s)
       if h_dense_gap_s > 0.0:  # only if this diagonal has not completed a step for h_dense_gap_s
         ok = ok & (self.since_d[self.rows, self.tgt] >= h_dense_gap_s)
       if h_dense_pair_s > 0.0:  # ... and the last step of either diagonal was either just now (pair) or long ago
         ok = ok & ((self.since <= h_dense_pair_s) | (self.since >= h_dense_gap_s))
+      if alt_only:
+        ok = ok & ((self.since >= 500.0) | (self.tgt != self.last))
       r = r + h_dense_w * hd * ok.float()
     self.last = torch.where(done, self.tgt, self.last)
     self.since = torch.where(done, torch.zeros_like(self.since), self.since)
     self.since_d[self.rows, self.tgt] = torch.where(done, torch.zeros_like(self.since), self.since_d[self.rows, self.tgt])
     self.owed &= ~done
     self.swung &= ~done
-    r = r * m.float()
+    scale = (
+      vx_step_alpha(env, 0.0, 1.0, trig_ramp_start, trig_ramp_end, relative=True)
+      if trig_ramp_end > 0
+      else 1.0
+    )
+    r = r * m.float() * scale
 
     log = env.extras["log"]
+    if trig_ramp_end > 0:
+      log["Metrics/trig_scale"] = torch.tensor(scale, device=r.device)
     mf = m.float()
     k = mf.sum().clamp(min=1)
     log["Metrics/trig_rate_per_s"] = (trig.float() * mf).sum() / k / self.step_dt
@@ -2106,3 +2194,475 @@ def diag_step_clock(
     dv = torch.rad2deg((robot.data.joint_pos[:, hp] - robot.data.default_joint_pos[:, hp]).abs()).mean(1)
     r = r - hip_pen_per_deg * dv
   return r * mf
+
+
+from mjlab.actuator import BuiltinPositionActuator, BuiltinVelocityActuator, IdealPdActuator
+from mjlab.managers.event_manager import requires_model_fields
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+
+
+@requires_model_fields("actuator_gainprm", "actuator_biasprm")
+def leg_pd_gains(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  kp_range: tuple[float, float] = (0.8, 1.2),
+  kd_range: tuple[float, float] = (0.8, 1.2),
+  asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> None:
+  """Randomize Kp and Kd on all BuiltinPositionActuator (leg) joints by scale."""
+  asset = env.scene[asset_cfg.name]
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  else:
+    env_ids = env_ids.to(env.device, dtype=torch.int)
+  default_gain = env.sim.get_default_field("actuator_gainprm")
+  default_bias = env.sim.get_default_field("actuator_biasprm")
+  for act in asset.actuators:
+    if isinstance(act, BuiltinPositionActuator):
+      ctrl_ids = act.global_ctrl_ids
+      n = len(ctrl_ids)
+      kp = torch.empty((len(env_ids), n), device=env.device).uniform_(*kp_range)
+      kd = torch.empty((len(env_ids), n), device=env.device).uniform_(*kd_range)
+      env.sim.model.actuator_gainprm[env_ids[:, None], ctrl_ids, 0] = (
+        default_gain[ctrl_ids, 0] * kp
+      )
+      env.sim.model.actuator_biasprm[env_ids[:, None], ctrl_ids, 1] = (
+        default_bias[ctrl_ids, 1] * kp
+      )
+      env.sim.model.actuator_biasprm[env_ids[:, None], ctrl_ids, 2] = (
+        default_bias[ctrl_ids, 2] * kd
+      )
+    elif isinstance(act, IdealPdActuator):
+      n = len(act.target_ids)
+      kp = torch.empty((len(env_ids), n), device=env.device).uniform_(*kp_range) * act.cfg.stiffness
+      kd = torch.empty((len(env_ids), n), device=env.device).uniform_(*kd_range) * act.cfg.damping
+      act.set_gains(env_ids, kp=kp, kd=kd)
+
+
+@requires_model_fields("actuator_forcerange")
+def wheel_effort_limits(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  effort_limit_range: tuple[float, float] = (0.7, 1.0),
+  asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> None:
+  """Independently randomize torque limit per wheel on BuiltinVelocityActuator."""
+  asset = env.scene[asset_cfg.name]
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  else:
+    env_ids = env_ids.to(env.device, dtype=torch.int)
+  default_fr = env.sim.get_default_field("actuator_forcerange")
+  for act in asset.actuators:
+    if not isinstance(act, BuiltinVelocityActuator):
+      continue
+    ctrl_ids = act.global_ctrl_ids
+    n = len(ctrl_ids)
+    scale = torch.empty((len(env_ids), n), device=env.device).uniform_(
+      *effort_limit_range
+    )
+    env.sim.model.actuator_forcerange[env_ids[:, None], ctrl_ids, 0] = (
+      default_fr[ctrl_ids, 0] * scale
+    )
+    env.sim.model.actuator_forcerange[env_ids[:, None], ctrl_ids, 1] = (
+      default_fr[ctrl_ids, 1] * scale
+    )
+
+
+class airborne_wheel_spin:
+  """Penalize airborne wheel speed deviating from expected rolling speed (vx_cmd / R).
+  Stops the policy from spinning lifted wheels like reaction wheels (30-46 rad/s in air).
+  Positive value; use a negative weight.
+  """
+
+  def __init__(self, cfg, env: ManagerBasedRlEnv):
+    p = cfg.params
+    self.asset = env.scene[p.get("asset_name", "robot")]
+    legs, _ = _wheel_legs(env, p["sensor_name"])
+    ids, names = self.asset.find_joints(
+      [f"{leg}_wheel_joint" for leg in legs], preserve_order=True
+    )
+    assert list(names) == [f"{leg}_wheel_joint" for leg in legs], names
+    self.wheel_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str,
+    wheel_radius: float = 0.086,
+    deadband: float = 2.0,
+    asset_name: str = "robot",
+  ) -> torch.Tensor:
+    sensor = env.scene[sensor_name]
+    in_air = (sensor.data.found == 0).float()  # [B, 4]
+    dq = self.asset.data.joint_vel[:, self.wheel_ids]  # [B, 4]
+    cmd = env.command_manager.get_command(command_name)
+    assert cmd is not None, f"Command '{command_name}' not found."
+    dq_ref = (cmd[:, 0] / wheel_radius).unsqueeze(1)  # [B, 1]
+    tol = deadband + (cmd[:, 2].abs() * 0.25 / wheel_radius).unsqueeze(1)
+    # Clamp excess to prevent single-step contact-penetration velocity spikes on stairs from blowing up critic value loss
+    excess = torch.clamp((dq - dq_ref).abs() - tol, min=0.0, max=40.0)
+    cost = (in_air * excess.square()).sum(1)
+    log = env.extras["log"]
+    log["Metrics/air_wheel_excess_max_rads"] = (
+      (in_air * (dq - dq_ref).abs()).max(1).values.mean()
+    )
+    return cost
+
+
+class stance_calf_zone:
+  """Two-sided calf angle zone applied ONLY to grounded (stance) legs, with deadband.
+  Prevents both straightening/rising tall and squatting too low during straight driving
+  and standing, while leaving lifted (in-air) legs 100% penalty-free for 4cm stepping.
+  Positive value; use a negative weight.
+  """
+
+  def __init__(self, cfg, env: ManagerBasedRlEnv):
+    p = cfg.params
+    self.asset = env.scene[p.get("asset_name", "robot")]
+    legs, _ = _wheel_legs(env, p["sensor_name"])
+    ids, names = self.asset.find_joints(
+      [f"{leg}_calf_joint" for leg in legs], preserve_order=True
+    )
+    assert list(names) == [f"{leg}_calf_joint" for leg in legs], names
+    self.joint_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str,
+    tol_straight: float = 0.0524,  # ~3 deg above default (-85.9 -> -82.9 deg)
+    tol_bend: float = 0.0873,      # ~5 deg below default (-85.9 -> -90.9 deg)
+    forward_scale: float = 1.0,
+    backward_scale: float = 1.0,
+    step_threshold: float = 0.05,
+    asset_name: str = "robot",
+    posture_terrains: tuple[str, ...] | None = None,
+  ) -> torch.Tensor:
+    sensor = env.scene[sensor_name]
+    in_contact = (sensor.data.found > 0).float()  # [B, 4]
+    dev = (
+      self.asset.data.joint_pos[:, self.joint_ids]
+      - self.asset.data.default_joint_pos[:, self.joint_ids]
+    )
+    over = torch.clamp(dev - tol_straight, min=0.0)
+    under = torch.clamp(-dev - tol_bend, min=0.0)
+    cost = (
+      in_contact
+      * (forward_scale * over.square() + backward_scale * under.square())
+    ).sum(1)
+    cmd = env.command_manager.get_command(command_name)
+    assert cmd is not None, f"Command '{command_name}' not found."
+    on = (cmd[:, 1].abs() + cmd[:, 2].abs()) < step_threshold
+    if posture_terrains is not None:
+      on = on & terrain_in(env, posture_terrains)
+    log = env.extras["log"]
+    log["Metrics/stance_calf_dev_max_deg"] = torch.rad2deg(
+      (in_contact * dev.abs()).max(1).values
+    ).mean()
+    return cost * on.float()
+
+
+def sample_synced_act_delay(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  min_lag: int = 0,
+  max_lag: int = 4,
+  asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> None:
+  """Sample one steady actuator delay lag per env on reset and apply identically
+  to ALL actuators (hip/thigh, calf, wheel) so they stay synchronized."""
+  asset = env.scene[asset_cfg.name]
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+  else:
+    env_ids = env_ids.to(env.device, dtype=torch.long)
+  if len(env_ids) == 0:
+    return
+  lags = torch.randint(min_lag, max_lag + 1, (len(env_ids),), device=env.device)
+  for act in asset.actuators:
+    if act.has_delay:
+      act.set_lags(lags, env_ids)
+
+
+def sample_synced_obs_delay(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  group_name: str = "actor",
+  choices: tuple[int, ...] = (0, 0, 1, 1, 2),
+) -> None:
+  """On step 1 of each fresh episode (after observation_manager.reset), sample one
+  steady observation delay lag per env and apply identically to all delayed sensor terms."""
+  del env_ids
+  fresh = (env.episode_length_buf == 1).nonzero(as_tuple=False).squeeze(-1)
+  if fresh.numel() == 0:
+    return
+  table = torch.tensor(choices, device=env.device, dtype=torch.long)
+  idx = torch.randint(0, len(choices), (fresh.numel(),), device=env.device)
+  lags = table[idx]
+  bufs = env.observation_manager._group_obs_term_delay_buffer.get(group_name, {})
+  for buf in bufs.values():
+    buf.set_lags(lags, fresh)
+
+
+class turn_hip_inward_guard:
+  """Symmetric inward-hip adduction guard during turning / strafing (|vy|+|wz| >= step_threshold).
+
+  out = side * (q_hip - q_default), where + is outward splay and - is inward tuck.
+  Outward splay is completely free (wider support polygon); inward tuck past
+  inward_tol (rad) is penalized quadratically across all 4 hips (FR/FL/RR/RL).
+  Prevents CCW (FL/RR) and CW (FR/RL) inward tuck from stacking with vy and flipping.
+  """
+
+  def __init__(self, cfg, env: ManagerBasedRlEnv):
+    asset = env.scene[cfg.params.get("asset_name", "robot")]
+    names = [f"{leg}_hip_joint" for leg in ("FR", "FL", "RR", "RL")]
+    ids, found = asset.find_joints(names, preserve_order=True)
+    assert list(found) == names, (names, found)
+    dev = env.device
+    self.joint_ids = torch.tensor(ids, device=dev, dtype=torch.long)
+    self.side = torch.tensor([-1.0, 1.0, -1.0, 1.0], device=dev)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    inward_tol: float = 0.0,
+    outward_tol: float = 0.314,
+    outward_scale: float = 0.25,
+    step_threshold: float = 0.05,
+    asset_name: str = "robot",
+    posture_terrains: tuple[str, ...] | None = None,
+    scan_sensor_name: str | None = None,
+    flat_std: float = 0.0,
+  ) -> torch.Tensor:
+    asset = env.scene[asset_name]
+    q = asset.data.joint_pos[:, self.joint_ids]
+    q0 = asset.data.default_joint_pos[:, self.joint_ids]
+    inward = -self.side * (q - q0)  # + = tucked inward (<90 deg wheel-ground), - = splayed outward (>90 deg)
+    in_excess = torch.clamp(inward - inward_tol, min=0.0)
+    out_excess = torch.clamp(-inward - outward_tol, min=0.0)
+    cost = (in_excess.square() + outward_scale * out_excess.square()).sum(1)
+    cmd = env.command_manager.get_command(command_name)
+    assert cmd is not None, f"Command '{command_name}' not found."
+    turning = (cmd[:, 1].abs() + cmd[:, 2].abs()) >= step_threshold
+    if posture_terrains is not None:
+      assert scan_sensor_name is not None
+      turning = turning & (
+        terrain_in(env, posture_terrains)
+        | flat_ground_mask(env, scan_sensor_name, flat_std)
+      )
+    if turning.any():
+      env.extras["log"]["Metrics/turn_hip_in_max_deg"] = torch.rad2deg(
+        inward[turning].max(1).values
+      ).mean()
+      env.extras["log"]["Metrics/turn_hip_out_max_deg"] = torch.rad2deg(
+        (-inward[turning]).max(1).values
+      ).mean()
+    return cost * turning.float()
+
+
+class straight_hip_heat_excess:
+  """Per-hip copper-loss excess penalty on straight / standing commands (positive value, use negative weight).
+
+  Computes hip_heat = hip_coeff * tau_hip^2 (W) for each of the 4 hips (FR/FL/RR/RL)
+  and penalizes sum(max(0, hip_heat - limit_w)). Encourages compliant hip tracking during
+  straight rolling (no fighting ground static friction against rear toe-out) and timely
+  unloading steps before sustained hip copper heating crosses the 2.5 W thermal limit.
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    asset = env.scene[cfg.params.get("asset_name", "robot")]
+    names = [f"{leg}_hip_joint" for leg in ("FR", "FL", "RR", "RL")]
+    ids, found = asset.find_actuators(names, preserve_order=True)
+    assert list(found) == names, (names, found)
+    self.act_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    hip_coeff: float = 0.53,
+    limit_w: float = 1.2,
+    step_threshold: float = 0.05,
+    asset_name: str = "robot",
+    posture_terrains: tuple[str, ...] | None = None,
+    scan_sensor_name: str | None = None,
+    flat_std: float = 0.0,
+  ) -> torch.Tensor:
+    asset = env.scene[asset_name]
+    tau = asset.data.actuator_force[:, self.act_ids]
+    heat = hip_coeff * torch.square(tau)  # (N, 4) in Watts
+    excess = torch.clamp(heat - limit_w, min=0.0, max=15.0).sum(1)
+    cmd = env.command_manager.get_command(command_name)
+    assert cmd is not None, f"Command '{command_name}' not found."
+    straight = (cmd[:, 1].abs() + cmd[:, 2].abs()) < step_threshold
+    if posture_terrains is not None:
+      assert scan_sensor_name is not None
+      straight = straight & (
+        terrain_in(env, posture_terrains)
+        | flat_ground_mask(env, scan_sensor_name, flat_std)
+      )
+    if straight.any():
+      env.extras["log"]["Metrics/straight_hip_heat_max_w"] = (
+        heat[straight].max(1).values.mean()
+      )
+    return excess * straight.float()
+
+
+def base_height_zone(
+  env: ManagerBasedRlEnv,
+  target_height: float = 0.40,
+  tol: float = 0.025,
+  asset_name: str = "robot",
+  posture_terrains: tuple[str, ...] | None = None,
+  scan_sensor_name: str | None = None,
+  flat_std: float = 0.0,
+) -> torch.Tensor:
+  """Quadratic dead-band penalty when base height leaves [target_height - tol, target_height + tol].
+
+  Positive value; use a negative weight. Zero inside the deadband so natural suspension
+  travel is free, while preventing excessive crouching or leg-straightening during high-speed
+  turns/combos. On rough terrain, pass posture_terrains=('flat',) + terrain_scan so slopes
+  and stairs remain unconstrained.
+  """
+  asset = env.scene[asset_name]
+  if scan_sensor_name is not None:
+    scan = env.scene[scan_sensor_name].data
+    # Mean ground z directly beneath robot from height scanner
+    ground_z = scan.hit_pos_w[:, :, 2].mean(dim=1)
+    h = asset.data.root_link_pos_w[:, 2] - ground_z
+  else:
+    h = asset.data.root_link_pos_w[:, 2]
+  err = torch.clamp((h - target_height).abs() - tol, min=0.0)
+  cost = torch.square(err)
+  if posture_terrains is not None:
+    assert scan_sensor_name is not None
+    on = terrain_in(env, posture_terrains) | flat_ground_mask(env, scan_sensor_name, flat_std)
+    cost = cost * on.float()
+  env.extras["log"]["Metrics/base_height_mean_m"] = h.mean()
+  return cost
+
+
+def _lerp_pair(a: tuple[float, float], b: tuple[float, float], s: float) -> tuple[float, float]:
+  return (a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s)
+
+
+def l2_aligned_dr_curriculum(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | slice,
+  start_step: int = 60000,   # iter 2500 (24 env steps/iter)
+  end_step: int = 120000,    # iter 5000
+  update_levels: int = 10,
+  ramp_real_id: bool = True,
+) -> dict[str, torch.Tensor]:
+  """One-stage DR curriculum smoothly ramping gentle bootstrap -> full Feishu L2 + Real-ID.
+
+  Updates discrete levels (0..update_levels) so startup physics DR is refreshed only
+  11 times total across the whole run (zero per-step overhead).
+  """
+  del env_ids
+  t = env.common_step_counter
+  if end_step <= start_step:
+    s = 1.0 if t >= end_step else 0.0
+  else:
+    s = min(max((t - start_step) / (end_step - start_step), 0.0), 1.0)
+  bucket = int(round(s * update_levels))
+  prev = getattr(env, "_l2_dr_curr_bucket", -1)
+
+  if bucket != prev:
+    env._l2_dr_curr_bucket = bucket
+    sb = bucket / float(update_levels)
+    em = env.event_manager
+
+    # 1. Startup physics & Real-ID joint dynamics
+    startup_pairs = {
+      "foot_friction": ((0.60, 1.00), (0.2, 1.25)),
+      "base_mass": ((-0.3, 0.5), (-1.0, 2.0)),
+    }
+    if ramp_real_id:
+      startup_pairs.update({
+        "calf_frictionloss": ((0.05, 0.30), (0.2, 1.6)),
+        "calf_damping": ((0.05, 0.30), (0.2, 1.5)),
+        "hip_thigh_frictionloss": ((0.02, 0.15), (0.1, 0.8)),
+        "hip_thigh_damping": ((0.02, 0.12), (0.1, 0.6)),
+      })
+    for name, (r0, r1) in startup_pairs.items():
+      if name in em.active_terms["startup"]:
+        em.get_term_cfg(name).params["ranges"] = _lerp_pair(r0, r1, sb)
+
+    if "base_com" in em.active_terms["startup"]:
+      com0 = {0: (-0.012, 0.008), 1: (-0.01, 0.01), 2: (-0.008, 0.012)}
+      com1 = {0: (-0.05, 0.03), 1: (-0.04, 0.04), 2: (-0.03, 0.05)}
+      em.get_term_cfg("base_com").params["ranges"] = {
+        ax: _lerp_pair(com0[ax], com1[ax], sb) for ax in (0, 1, 2)
+      }
+    if "leg_pd_gains" in em.active_terms["startup"]:
+      pd_r = _lerp_pair((0.95, 1.05), (0.8, 1.2), sb)
+      cfg_pd = em.get_term_cfg("leg_pd_gains")
+      cfg_pd.params["kp_range"] = pd_r
+      cfg_pd.params["kd_range"] = pd_r
+    if "wheel_effort_limits" in em.active_terms["startup"]:
+      em.get_term_cfg("wheel_effort_limits").params["effort_limit_range"] = _lerp_pair(
+        (0.90, 1.0), (0.7, 1.0), sb
+      )
+    if "encoder_bias" in em.active_terms["startup"]:
+      em.get_term_cfg("encoder_bias").params["bias_range"] = _lerp_pair(
+        (-0.005, 0.005), (-0.015, 0.015), sb
+      )
+
+    # Re-apply startup physics randomization (triggers set_const automatically)
+    em.apply("startup")
+
+    # 2. Delays & burst action drop
+    if "synced_act_delay" in em.active_terms["reset"]:
+      em.get_term_cfg("synced_act_delay").params["max_lag"] = int(round(4 * sb))
+    if "synced_obs_delay" in em.active_terms["step"]:
+      if sb < 0.25:
+        choices = (0,)
+      elif sb < 0.65:
+        choices = (0, 0, 1, 1)
+      else:
+        choices = (0, 0, 1, 1, 2)
+      em.get_term_cfg("synced_obs_delay").params["choices"] = choices
+
+    for act_name in ("joint_pos", "wheel_vel"):
+      if act_name in env.action_manager.active_terms:
+        env.action_manager.get_term(act_name).cfg.drop_prob = 0.004 * sb
+
+    # 3. Gaussian observation noise
+    noise_targets = {
+      "base_ang_vel": 0.05,
+      "projected_gravity": 0.03,
+      "joint_pos": 0.008,
+      "joint_vel": 0.25,
+    }
+    noise_scale = 0.3 + 0.7 * sb
+    om = env.observation_manager
+    for term_name, term_cfg in zip(
+      om._group_obs_term_names["actor"], om._group_obs_term_cfgs["actor"], strict=False
+    ):
+      if term_name in noise_targets and term_cfg.noise is not None and hasattr(term_cfg.noise, "std"):
+        term_cfg.noise.std = noise_targets[term_name] * noise_scale
+
+    # 4. Reset tilt & push perturbations
+    if "reset_base" in em.active_terms["reset"]:
+      tilt = 0.05 + (0.175 - 0.05) * sb
+      z_r = _lerp_pair((0.01, 0.03), (0.03, 0.08), sb)
+      pr = em.get_term_cfg("reset_base").params["pose_range"]
+      pr["roll"] = (-tilt, tilt)
+      pr["pitch"] = (-tilt, tilt)
+      pr["z"] = z_r
+    if "push_robot" in em.active_terms["interval"]:
+      p_scale = 0.3 + 0.7 * sb
+      vr = em.get_term_cfg("push_robot").params["velocity_range"]
+      vr["x"] = (-0.5 * p_scale, 0.5 * p_scale)
+      vr["y"] = (-0.5 * p_scale, 0.5 * p_scale)
+      vr["z"] = (-0.4 * p_scale, 0.4 * p_scale)
+      vr["roll"] = (-0.52 * p_scale, 0.52 * p_scale)
+      vr["pitch"] = (-0.52 * p_scale, 0.52 * p_scale)
+      vr["yaw"] = (-0.78 * p_scale, 0.78 * p_scale)
+
+  return {"dr_scale": torch.tensor(s, device=env.device)}
