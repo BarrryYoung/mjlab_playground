@@ -384,6 +384,8 @@ class clean_swing_arch_clearance(feet_swing_height_aligned):
     terrain_targets: dict[str, float] | None = None,
     terrain_vx_scales: dict[str, float] | None = None,
     terrain_steer_scales: dict[str, float] | None = None,
+    arch_blend: float = 1.0,
+    vxstep_target: float = 0.054,
   ) -> torch.Tensor:
     contact_sensor = env.scene[sensor_name]
     command = env.command_manager.get_command(command_name)
@@ -401,6 +403,14 @@ class clean_swing_arch_clearance(feet_swing_height_aligned):
     steer = torch.abs(command[:, 1]) + torch.abs(command[:, 2])
     a = rough_mdp.vx_step_alpha(env, alpha0, alpha1, ramp_start, ramp_end)
     vxm = (steer <= command_threshold) & (command[:, 0].abs() >= vx_step_min)
+
+    vxstep_cost = None
+    if arch_blend < 1.0:
+      vxstep_active = (steer > command_threshold).float() + a * vxm.float()
+      if posture_terrains is not None:
+        vxstep_active = vxstep_active * terrain_in(env, posture_terrains).float()
+      vx_err = self.peak_heights / max(vxstep_target, 1e-4) - 1.0
+      vxstep_cost = torch.sum(torch.square(vx_err) * first_contact.float(), dim=1) * vxstep_active
 
     if terrain_targets is None and terrain_vx_scales is None and terrain_steer_scales is None:
       vx_w = torch.full_like(steer, a)
@@ -423,10 +433,17 @@ class clean_swing_arch_clearance(feet_swing_height_aligned):
         first_contact, torch.zeros_like(self.peak_heights), self.peak_heights
       )
 
+      if arch_blend <= 0.0:
+        assert vxstep_cost is not None
+        return vxstep_cost
       phase = (t_air / max(arch_dur_s, 1e-3)).clamp(0.0, 1.0)
       h_ref = target_clearance * torch.sin(torch.pi * phase)
       under = torch.relu(h_ref - clearance) / max(target_clearance, 1e-4)
-      return (under.square() * in_air.float()).sum(dim=1) * active
+      arch_cost = (under.square() * in_air.float()).sum(dim=1) * active
+      if arch_blend >= 1.0:
+        return arch_cost
+      assert vxstep_cost is not None
+      return (1.0 - arch_blend) * vxstep_cost + arch_blend * arch_cost
 
     tgt = torch.full((env.num_envs, 1), target_clearance, device=env.device)
     if terrain_targets is not None:
@@ -465,10 +482,17 @@ class clean_swing_arch_clearance(feet_swing_height_aligned):
       first_contact, torch.zeros_like(self.peak_heights), self.peak_heights
     )
 
+    if arch_blend <= 0.0:
+      assert vxstep_cost is not None
+      return vxstep_cost
     phase = (t_air / max(arch_dur_s, 1e-3)).clamp(0.0, 1.0)
     h_ref = tgt * torch.sin(torch.pi * phase)
     under = torch.relu(h_ref - clearance) / tgt.clamp(min=1e-4)
-    return (under.square() * in_air.float()).sum(dim=1) * active
+    arch_cost = (under.square() * in_air.float()).sum(dim=1) * active
+    if arch_blend >= 1.0:
+      return arch_cost
+    assert vxstep_cost is not None
+    return (1.0 - arch_blend) * vxstep_cost + arch_blend * arch_cost
 
 
 class clean_diagonal_gait(rough_mdp.diagonal_gait_v2_vxstep):
@@ -1713,8 +1737,13 @@ def clean_flat_curriculum(
       ),
       (
         "foot_swing_clearance",
-        _lerp(_lerp(0.0, -1.65, sb), -2.25, sc),
-        {"target_clearance": _lerp(0.030, 0.036, sb), "arch_dur_s": _lerp(0.20, 0.22, sb)},
+        _lerp(-0.8, -2.25, sb),
+        {
+          "arch_blend": sb,
+          "vxstep_target": 0.054,
+          "target_clearance": _lerp(0.034, 0.036, sb),
+          "arch_dur_s": _lerp(0.20, 0.22, sb),
+        },
       ),
       ("leg_energy", -0.0005, {}),
       (

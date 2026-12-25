@@ -525,12 +525,14 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "foot_swing_clearance": RewardTermCfg(
       func=clean_mdp.clean_swing_arch_clearance,
-      weight=-2.25 if final else 0.0,
+      weight=-2.25 if final else -0.8,
       params={
         "sensor_name": "feet_ground_contact",
         "height_sensor_name": "foot_height_scan",
-        "target_clearance": 0.036 if final else 0.030,
+        "target_clearance": 0.036 if final else 0.034,
         "arch_dur_s": 0.22 if final else 0.20,
+        "arch_blend": 1.0 if final else 0.0,
+        "vxstep_target": 0.054,
         "command_name": "twist",
         "command_threshold": 0.05,
         "vx_step_min": 0.2,
