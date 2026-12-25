@@ -32,3 +32,12 @@ draft_*/
 
 # tools/gait_eval/eval.sh output
 gait_eval_out/
+
+# Local non-source scratch/deliverables/screens (kept on disk, ignored by git)
+checkpoints/clean_*/
+checkpoints/clean_stage1_*.pt
+deliverables/
+skills/
+MUJOCO_LOG.TXT
+eval核对.md
+image.png

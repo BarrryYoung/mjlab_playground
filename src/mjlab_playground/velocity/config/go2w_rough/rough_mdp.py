@@ -2209,7 +2209,7 @@ def leg_pd_gains(
   kd_range: tuple[float, float] = (0.8, 1.2),
   asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> None:
-  """Randomize Kp and Kd on all BuiltinPositionActuator (leg) joints by scale."""
+  """Randomize Kp and Kd only on position-controlled leg actuators."""
   asset = env.scene[asset_cfg.name]
   if env_ids is None:
     env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
@@ -2232,7 +2232,7 @@ def leg_pd_gains(
       env.sim.model.actuator_biasprm[env_ids[:, None], ctrl_ids, 2] = (
         default_bias[ctrl_ids, 2] * kd
       )
-    elif isinstance(act, IdealPdActuator):
+    elif isinstance(act, IdealPdActuator) and act.command_field == "position":
       n = len(act.target_ids)
       kp = torch.empty((len(env_ids), n), device=env.device).uniform_(*kp_range) * act.cfg.stiffness
       kd = torch.empty((len(env_ids), n), device=env.device).uniform_(*kd_range) * act.cfg.damping

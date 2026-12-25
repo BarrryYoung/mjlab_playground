@@ -1,4 +1,7 @@
-"""PPO with height-scan-gated online flat teacher anchoring.
+"""PPO with online teacher anchoring by terrain scan or command range.
+
+The optional old_cmd_all_terrain mode preserves a rough teacher's command
+range on every terrain. The default flat_scan mode works as follows.
 
 Prevents catastrophic forgetting of fine flat-ground gaits (e.g. triggered
 diagonal hip-stepping ``diag_trig`` and turn/strafe stepping ``dgv2``) during
@@ -41,7 +44,7 @@ from mjlab_playground.velocity.config.go2w_rough.symmetry import (
 
 @dataclass
 class RslRlPpoTeacherAnchorAlgorithmCfg(RslRlPpoSymmetryAlgorithmCfg):
-  """PPO + symmetry + height-scan-gated frozen flat teacher anchor."""
+  """PPO + symmetry + frozen teacher anchor."""
 
   class_name: str = "mjlab_playground.rl.teacher_anchor_ppo:TeacherAnchorPPO"
   teacher_ckpt: str = ""
@@ -50,10 +53,12 @@ class RslRlPpoTeacherAnchorAlgorithmCfg(RslRlPpoSymmetryAlgorithmCfg):
   anchor_loss_type: str = "kl_mean"
   min_std: float = 0.15
   max_std: float = 1.0
+  anchor_mode: str = "flat_scan"
+  old_cmd_vx_range: tuple[float, float] = (-1.02, 1.02)
 
 
 class TeacherAnchorPPO(PPO):
-  """PPO augmented with a height-scan-gated frozen flat teacher anchor."""
+  """PPO augmented with a masked frozen teacher anchor."""
 
   def __init__(
     self,
@@ -64,6 +69,8 @@ class TeacherAnchorPPO(PPO):
     anchor_loss_type: str = "kl_mean",
     min_std: float = 0.15,
     max_std: float = 1.0,
+    anchor_mode: str = "flat_scan",
+    old_cmd_vx_range: tuple[float, float] = (-1.02, 1.02),
     _hs_meta: dict[str, Any] | None = None,
     **kwargs: Any,
   ) -> None:
@@ -73,6 +80,11 @@ class TeacherAnchorPPO(PPO):
     if anchor_loss_type not in ("kl_mean", "mse"):
       raise ValueError(f"Unsupported anchor_loss_type: {anchor_loss_type}")
 
+    if anchor_mode not in ("flat_scan", "old_cmd_all_terrain"):
+      raise ValueError(f"Unsupported anchor_mode: {anchor_mode}")
+    self.anchor_mode = anchor_mode
+    self.old_cmd_vx_range = old_cmd_vx_range
+    self.cmd_start = _hs_meta.get("cmd_start")
     self.anchor_coeff = float(anchor_coeff)
     self.flat_std = float(flat_std)
     self.anchor_loss_type = anchor_loss_type
@@ -95,7 +107,7 @@ class TeacherAnchorPPO(PPO):
       self._load_teacher_from_path(teacher_ckpt)
 
     print(
-      f"[TeacherAnchorPPO] coeff={self.anchor_coeff}, loss={self.anchor_loss_type}, "
+      f"[TeacherAnchorPPO] mode={self.anchor_mode}, coeff={self.anchor_coeff}, loss={self.anchor_loss_type}, "
       f"flat_std={self.flat_std}m, critic height_scan=[{self.hs_start}:{self.hs_end}] "
       f"(inv_scale={self.hs_inv_scale}, max_dist={self.hs_max_distance})"
     )
@@ -116,7 +128,7 @@ class TeacherAnchorPPO(PPO):
       self.teacher_var = torch.ones(1, device=self.device)
     self.teacher_loaded = True
     print(
-      f"[TeacherAnchorPPO] Loaded frozen flat teacher from {source} "
+      f"[TeacherAnchorPPO] Loaded frozen teacher from {source} "
       f"(std min/max={self.teacher_var.sqrt().min().item():.3f}/"
       f"{self.teacher_var.sqrt().max().item():.3f})"
     )
@@ -180,7 +192,12 @@ class TeacherAnchorPPO(PPO):
     scale = float(tcfg.scale) if tcfg.scale is not None else 1.0
     sensor_name = tcfg.params["sensor_name"]
     max_distance = float(u.scene[sensor_name].cfg.max_distance)
+    cmd_idx = names.index("command") if "command" in names else None
+    if cfg["algorithm"].get("anchor_mode") == "old_cmd_all_terrain":
+      if cmd_idx is None or dims[cmd_idx] < 3:
+        raise ValueError("old_cmd_all_terrain requires a 3-axis critic command")
     cfg["algorithm"]["_hs_meta"] = {
+      "cmd_start": sum(dims[:cmd_idx]) if cmd_idx is not None else None,
       "hs_start": hs_start,
       "hs_end": hs_end,
       "hs_inv_scale": 1.0 / scale,
@@ -291,14 +308,20 @@ class TeacherAnchorPPO(PPO):
         - self.entropy_coef * entropy.mean()
       )
 
-      # Height-scan-gated Flat Teacher Anchor loss
-      is_flat = self._flat_mask_from_critic(orig_obs["critic"])
-      flat_frac = is_flat.float().mean().item()
-      if self.teacher_loaded and self.anchor_coeff > 0.0 and is_flat.any():
-        student_mean_flat = distribution_params[0][is_flat]
+      # Keep the historical flat_* metric keys for both anchor modes.
+      if self.anchor_mode == "flat_scan":
+        anchor_mask = self._flat_mask_from_critic(orig_obs["critic"])
+      else:
+        assert self.cmd_start is not None
+        cmd = orig_obs["critic"][:, self.cmd_start : self.cmd_start + 3]
+        lo, hi = self.old_cmd_vx_range
+        anchor_mask = (cmd[:, 0] >= lo) & (cmd[:, 0] <= hi)
+      flat_frac = anchor_mask.float().mean().item()
+      if self.teacher_loaded and self.anchor_coeff > 0.0 and anchor_mask.any():
+        student_mean = distribution_params[0][anchor_mask]
         with torch.no_grad():
-          teacher_mean_flat = self.teacher_actor(orig_obs[is_flat])
-        diff = student_mean_flat - teacher_mean_flat
+          teacher_mean = self.teacher_actor(orig_obs[anchor_mask])
+        diff = student_mean - teacher_mean
         flat_rmse = diff.square().mean().sqrt().item()
         if self.anchor_loss_type == "kl_mean":
           anchor_loss = (diff.square() / (2.0 * self.teacher_var)).sum(dim=-1).mean()
