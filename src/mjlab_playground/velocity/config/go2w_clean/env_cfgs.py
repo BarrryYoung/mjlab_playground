@@ -458,7 +458,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "track_angular_velocity": RewardTermCfg(
       func=clean_mdp.track_angular_velocity_terrain_decoupled,
-      weight=6.4 if final else 2.2,
+      weight=6.4 if final else 2.5,
       params={
         "command_name": "twist",
         "std": 0.18 if final else 0.45,
@@ -487,18 +487,18 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         },
         "std_rolling": {
           r".*(FR|FL|RR|RL)_hip_joint.*": 0.16,
-          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.12,
-          r".*(FR|FL|RR|RL)_calf_joint.*": 0.28,
+          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.12 if final else 0.11,
+          r".*(FR|FL|RR|RL)_calf_joint.*": 0.28 if final else 0.36,
         },
         "std_walking": {
           r".*(FR|FL|RR|RL)_hip_joint.*": 0.32,
-          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.21,
-          r".*(FR|FL|RR|RL)_calf_joint.*": 0.34,
+          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.21 if final else 0.22,
+          r".*(FR|FL|RR|RL)_calf_joint.*": 0.34 if final else 0.36,
         },
         "std_running": {
           r".*(FR|FL|RR|RL)_hip_joint.*": 0.32,
-          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.21,
-          r".*(FR|FL|RR|RL)_calf_joint.*": 0.34,
+          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.21 if final else 0.22,
+          r".*(FR|FL|RR|RL)_calf_joint.*": 0.34 if final else 0.36,
         },
         "walking_threshold": 0.05,
         "running_threshold": 1.5,
@@ -512,7 +512,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
         "period": 0.595 if final else 0.50,
-        "sigma": 0.075 if final else 0.055,
+        "sigma": 0.075 if final else 0.05,
         "contact_threshold": 0.8,
         "full_load_frac": 0.5,
         "straight_threshold": 1e-3,
@@ -525,7 +525,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "foot_swing_clearance": RewardTermCfg(
       func=clean_mdp.clean_swing_arch_clearance,
-      weight=-2.25 if final else -0.45,
+      weight=-2.25 if final else 0.0,
       params={
         "sensor_name": "feet_ground_contact",
         "height_sensor_name": "foot_height_scan",
@@ -565,11 +565,11 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=-32.0 if final else -2.0,
       params={
         "command_name": "twist",
-        "in_tol_straight": 0.025,
-        "in_tol_turn": 0.095,
-        "in_straight_boost": 4.0,
-        "in_turn_boost": 6.5,
-        "lin_in_straight": 0.10,
+        "in_tol_straight": 0.025 if final else 0.015,
+        "in_tol_turn": 0.095 if final else 0.122,
+        "in_straight_boost": 4.0 if final else 7.0,
+        "in_turn_boost": 6.5 if final else 4.5,
+        "lin_in_straight": 0.10 if final else 0.18,
         "lin_in_turn": 0.10,
         "out_tol_front": 0.025,
         "out_tol_rear": 0.042,
@@ -587,7 +587,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "min_gap_s": 0.08,
         "pair_window_s": 0.65,
         "cooldown_s": 3.0,
-        "h_target": 0.033 if final else 0.042,
+        "h_target": 0.033 if final else 0.044,
         "h_dense_w": 2.2,
         "land_bonus": 12.0,
         "reset_sigma": 1.6,
@@ -608,8 +608,8 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=-1.35 if final else 0.0,
       params={
         "sensor_name": "feet_ground_contact",
-        "td_thresh": 116.0,
-        "td_scale": 50.0,
+        "td_thresh": 116.0 if final else 110.0,
+        "td_scale": 50.0 if final else 55.0,
         "contact_thresh": 5.0,
         "max_per_foot": 9.0,
         "spawn_ignore_steps": 5,
@@ -622,7 +622,13 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg.curriculum = {
       "clean_flat_curr": CurriculumTermCfg(
         func=clean_mdp.clean_flat_curriculum,
-        params={"start_step": 43200, "end_step": 91200, "update_levels": 10},
+        params={
+          "stage_b_start": 38400,
+          "stage_b_end": 86400,
+          "stage_c_start": 86400,
+          "stage_c_end": 120000,
+          "update_levels": 10,
+        },
       ),
     }
   else:

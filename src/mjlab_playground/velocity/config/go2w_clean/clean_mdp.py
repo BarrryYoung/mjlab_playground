@@ -1656,71 +1656,86 @@ class clean_rough_curriculum:
 def clean_flat_curriculum(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | slice,
-  start_step: int = 43200,   # iter 1800 (24 steps/iter)
-  end_step: int = 91200,     # iter 3800
+  stage_b_start: int = 38400,   # iter 1600 (24 steps/iter)
+  stage_b_end: int = 86400,     # iter 3600
+  stage_c_start: int = 86400,   # iter 3600
+  stage_c_end: int = 120000,    # iter 5000 (then steady 5000..8000)
   update_levels: int = 10,
 ) -> dict[str, torch.Tensor]:
-  """Original v12e Flat curriculum (ramps DR/Real-ID + reward sharpness over iters 1800..3800)."""
+  """Condensed single-shot Stage-1 curriculum reproducing v11b -> v12_arch_val -> v12e@9250:
+    Stage A (0..38400):      exact v11b boot with fsc=0.0 (DR=0, obs_delay=(0,)).
+    Stage B (38400..86400):  v11b + arch clearance + full L2 DR/delay (s_b: 0->1, s_c=0).
+    Stage C (86400..120000): interpolate smoothly to exact v12e@9250 final values (s_c: 0->1).
+  """
   out = rough_mdp.l2_aligned_dr_curriculum(
     env,
     env_ids,
-    start_step=start_step,
-    end_step=end_step,
+    start_step=stage_b_start,
+    end_step=stage_b_end,
     update_levels=update_levels,
     ramp_real_id=True,
   )
   t = env.common_step_counter
-  s = (1.0 if t >= end_step else 0.0) if end_step <= start_step else min(
-    max((t - start_step) / (end_step - start_step), 0.0), 1.0
+  s_b_raw = (1.0 if t >= stage_b_end else 0.0) if stage_b_end <= stage_b_start else min(
+    max((t - stage_b_start) / (stage_b_end - stage_b_start), 0.0), 1.0
   )
-  bucket = int(round(s * update_levels))
-  prev = getattr(env, "_clean_flat_curr_bucket", -1)
+  s_c_raw = (1.0 if t >= stage_c_end else 0.0) if stage_c_end <= stage_c_start else min(
+    max((t - stage_c_start) / (stage_c_end - stage_c_start), 0.0), 1.0
+  )
+  bucket_b = int(round(s_b_raw * update_levels))
+  bucket_c = int(round(s_c_raw * update_levels))
+  bucket = (bucket_b, bucket_c)
+  prev = getattr(env, "_clean_flat_curr_bucket", None)
   if bucket != prev:
     env._clean_flat_curr_bucket = bucket
-    sb = bucket / float(update_levels)
+    sb = bucket_b / float(update_levels)
+    sc = bucket_c / float(update_levels)
     rm = env.reward_manager
     updates = (
       (
         "track_linear_velocity",
-        _lerp(1.6, 4.3, sb),
+        _lerp(_lerp(1.6, 4.8, sb), 4.3, sc),
         {"std": _lerp(0.45, 0.25, sb), "std_y": _lerp(0.40, 0.22, sb), "l1_ratio": _lerp(0.0, 0.42, sb)},
       ),
       (
         "track_angular_velocity",
-        _lerp(2.2, 6.4, sb),
+        _lerp(2.5, 6.4, sb),
         {"std": _lerp(0.45, 0.18, sb), "l1_ratio": _lerp(0.0, 0.48, sb)},
       ),
-      ("pose", _lerp(1.0, 1.40, sb), {"roll_blend": _lerp(0.0, 1.0, sb)}),
+      ("pose", _lerp(_lerp(1.0, 1.30, sb), 1.40, sc), {"roll_blend": _lerp(0.0, 1.0, sb)}),
       (
         "dgv2",
-        _lerp(1.05, 0.85, sb),
-        {"period": _lerp(0.50, 0.595, sb), "sigma": _lerp(0.055, 0.075, sb)},
+        _lerp(_lerp(1.05, 1.00, sb), 0.85, sc),
+        {
+          "period": _lerp(0.50, 0.595, sb),
+          "sigma": _lerp(_lerp(0.05, 0.055, sb), 0.075, sc),
+        },
       ),
       (
         "foot_swing_clearance",
-        _lerp(-0.45, -2.25, sb),
+        _lerp(0.0, -2.25, sb),
         {"target_clearance": _lerp(0.034, 0.036, sb), "arch_dur_s": _lerp(0.20, 0.22, sb)},
       ),
       ("leg_energy", -0.0005, {}),
       (
         "smooth_hip_guard",
-        _lerp(-2.0, -32.0, sb),
+        _lerp(_lerp(-2.0, -28.0, sb), -32.0, sc),
         {
-          "in_tol_straight": 0.025,
-          "in_tol_turn": 0.095,
-          "in_straight_boost": 4.0,
-          "in_turn_boost": 6.5,
-          "lin_in_straight": 0.10,
+          "in_tol_straight": _lerp(0.015, 0.025, sc),
+          "in_tol_turn": _lerp(0.122, 0.095, sc),
+          "in_straight_boost": _lerp(7.0, 4.0, sc),
+          "in_turn_boost": _lerp(4.5, 6.5, sc),
+          "lin_in_straight": _lerp(0.18, 0.10, sc),
           "lin_in_turn": 0.10,
         },
       ),
-      ("hip_thermal", _lerp(-0.0005, -0.12, sb), {}),
+      ("hip_thermal", _lerp(_lerp(-0.0005, -0.055, sb), -0.12, sc), {}),
       (
         "hip_unload_step",
-        _lerp(2.5, 2.8, sb),
+        _lerp(_lerp(2.5, 3.0, sb), 2.8, sc),
         {
           "period_s": _lerp(3.4, 3.7, sb),
-          "h_target": _lerp(0.042, 0.033, sb),
+          "h_target": _lerp(_lerp(0.044, 0.038, sb), 0.033, sc),
           "h_dense_w": 2.2,
           "href_dur_s": _lerp(0.23, 0.29, sb),
           "min_air_s": _lerp(0.12, 0.16, sb),
@@ -1731,8 +1746,11 @@ def clean_flat_curriculum(
       ),
       (
         "soft_contact_force_substep",
-        _lerp(0.0, -1.35, sb),
-        {"td_thresh": 116.0, "td_scale": 50.0},
+        _lerp(_lerp(0.0, -1.05, sb), -1.35, sc),
+        {
+          "td_thresh": _lerp(110.0, 116.0, sc),
+          "td_scale": _lerp(55.0, 50.0, sc),
+        },
       ),
     )
     for name, w, p_upd in updates:
@@ -1740,5 +1758,7 @@ def clean_flat_curriculum(
         tcfg = rm.get_term_cfg(name)
         tcfg.weight = w
         tcfg.params.update(p_upd)
-  out["reward_scale"] = torch.tensor(s, device=env.device)
+  out["stage_b_s"] = torch.tensor(s_b_raw, device=env.device)
+  out["stage_c_s"] = torch.tensor(s_c_raw, device=env.device)
+  out["reward_scale"] = torch.tensor(s_b_raw, device=env.device)
   return out
