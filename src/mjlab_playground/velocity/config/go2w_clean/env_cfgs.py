@@ -458,7 +458,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "track_angular_velocity": RewardTermCfg(
       func=clean_mdp.track_angular_velocity_terrain_decoupled,
-      weight=6.4 if final else 2.5,
+      weight=6.4 if final else 2.2,
       params={
         "command_name": "twist",
         "std": 0.18 if final else 0.45,
@@ -529,7 +529,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       params={
         "sensor_name": "feet_ground_contact",
         "height_sensor_name": "foot_height_scan",
-        "target_clearance": 0.036 if final else 0.034,
+        "target_clearance": 0.036 if final else 0.030,
         "arch_dur_s": 0.22 if final else 0.20,
         "command_name": "twist",
         "command_threshold": 0.05,
@@ -567,10 +567,10 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "command_name": "twist",
         "in_tol_straight": 0.025 if final else 0.015,
         "in_tol_turn": 0.095 if final else 0.122,
-        "in_straight_boost": 4.0 if final else 7.0,
+        "in_straight_boost": 4.0 if final else 0.0,
         "in_turn_boost": 6.5 if final else 4.5,
-        "lin_in_straight": 0.10 if final else 0.18,
-        "lin_in_turn": 0.10,
+        "lin_in_straight": 0.10 if final else 0.05,
+        "lin_in_turn": 0.10 if final else 0.08,
         "out_tol_front": 0.025,
         "out_tol_rear": 0.042,
         "out_tol_turn": 0.35,
@@ -623,7 +623,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "clean_flat_curr": CurriculumTermCfg(
         func=clean_mdp.clean_flat_curriculum,
         params={
-          "stage_b_start": 38400,
+          "stage_b_start": 43200,
           "stage_b_end": 86400,
           "stage_c_start": 86400,
           "stage_c_end": 120000,

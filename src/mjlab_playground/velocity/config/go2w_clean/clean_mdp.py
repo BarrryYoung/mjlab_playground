@@ -1656,15 +1656,15 @@ class clean_rough_curriculum:
 def clean_flat_curriculum(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | slice,
-  stage_b_start: int = 38400,   # iter 1600 (24 steps/iter)
+  stage_b_start: int = 43200,   # iter 1800 (24 steps/iter, matches v11b)
   stage_b_end: int = 86400,     # iter 3600
   stage_c_start: int = 86400,   # iter 3600
   stage_c_end: int = 120000,    # iter 5000 (then steady 5000..8000)
   update_levels: int = 10,
 ) -> dict[str, torch.Tensor]:
   """Condensed single-shot Stage-1 curriculum reproducing v11b -> v12_arch_val -> v12e@9250:
-    Stage A (0..38400):      exact v11b boot with fsc=0.0 (DR=0, obs_delay=(0,)).
-    Stage B (38400..86400):  v11b + arch clearance + full L2 DR/delay (s_b: 0->1, s_c=0).
+    Stage A (0..43200):      exact v11b boot smooth_hip_guard (0.0/0.05/0.08), track_ang=2.2, fsc=0.0 (DR=0, obs_delay=(0,)).
+    Stage B (43200..86400):  v11b-exact smooth_hip_guard + arch clearance (0->-1.65) + full L2 DR/delay (s_b: 0->1, s_c=0).
     Stage C (86400..120000): interpolate smoothly to exact v12e@9250 final values (s_c: 0->1).
   """
   out = rough_mdp.l2_aligned_dr_curriculum(
@@ -1699,7 +1699,7 @@ def clean_flat_curriculum(
       ),
       (
         "track_angular_velocity",
-        _lerp(2.5, 6.4, sb),
+        _lerp(2.2, 6.4, sb),
         {"std": _lerp(0.45, 0.18, sb), "l1_ratio": _lerp(0.0, 0.48, sb)},
       ),
       ("pose", _lerp(_lerp(1.0, 1.30, sb), 1.40, sc), {"roll_blend": _lerp(0.0, 1.0, sb)}),
@@ -1713,8 +1713,8 @@ def clean_flat_curriculum(
       ),
       (
         "foot_swing_clearance",
-        _lerp(0.0, -2.25, sb),
-        {"target_clearance": _lerp(0.034, 0.036, sb), "arch_dur_s": _lerp(0.20, 0.22, sb)},
+        _lerp(_lerp(0.0, -1.65, sb), -2.25, sc),
+        {"target_clearance": _lerp(0.030, 0.036, sb), "arch_dur_s": _lerp(0.20, 0.22, sb)},
       ),
       ("leg_energy", -0.0005, {}),
       (
@@ -1723,10 +1723,10 @@ def clean_flat_curriculum(
         {
           "in_tol_straight": _lerp(0.015, 0.025, sc),
           "in_tol_turn": _lerp(0.122, 0.095, sc),
-          "in_straight_boost": _lerp(7.0, 4.0, sc),
+          "in_straight_boost": _lerp(0.0, 4.0, sc),
           "in_turn_boost": _lerp(4.5, 6.5, sc),
-          "lin_in_straight": _lerp(0.18, 0.10, sc),
-          "lin_in_turn": 0.10,
+          "lin_in_straight": _lerp(0.05, 0.10, sc),
+          "lin_in_turn": _lerp(0.08, 0.10, sc),
         },
       ),
       ("hip_thermal", _lerp(_lerp(-0.0005, -0.055, sb), -0.12, sc), {}),
