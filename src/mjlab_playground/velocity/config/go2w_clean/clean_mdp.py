@@ -500,9 +500,25 @@ class clean_diagonal_gait(rough_mdp.diagonal_gait_v2_vxstep):
   and dynamic ring-buffer resizing so curriculum can smoothly ramp `period` (0.50 -> 0.58 s).
 
   While `alpha > 0`, straight moving envs receive `0.5 * last_gait + 0.5 * dense_diag`,
-  so the separate `diag_swing` reward term is no longer needed. When `alpha == 0` and
-  `end_mode == "free"`, straight moving envs pay 0 and never conflict with `hip_unload_step`.
+  so the separate `diag_swing` reward term is no longer needed. Anti-monopoly EMA gating
+  (`tau=1.5s`, deadband `0.10`, ramp `0.10`) passes 100% of alternating trot while shutting
+  off single-diagonal repeated hopping within <1s. When `alpha == 0` and `end_mode == "free"`,
+  straight moving envs pay 0 and never conflict with `hip_unload_step`.
   """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(cfg, env)
+    self.air_ema_a = torch.zeros(env.num_envs, device=env.device)
+    self.air_ema_b = torch.zeros(env.num_envs, device=env.device)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    super().reset(env_ids)
+    if env_ids is None:
+      self.air_ema_a.zero_()
+      self.air_ema_b.zero_()
+    else:
+      self.air_ema_a[env_ids] = 0.0
+      self.air_ema_b[env_ids] = 0.0
 
   def set_period(self, period: float) -> None:
     new_w = max(2, round(period / self.step_dt))
@@ -577,7 +593,14 @@ class clean_diagonal_gait(rough_mdp.diagonal_gait_v2_vxstep):
         torch.exp(-torch.square((t_air - target_air) / air_sigma)),
         1.0,
       )
-      dense_diag = (a_up | b_up).float() * q_air
+      decay = math.exp(-self.step_dt / 1.5)
+      self.air_ema_a.mul_(decay).add_(a_up.float(), alpha=1.0 - decay)
+      self.air_ema_b.mul_(decay).add_(b_up.float(), alpha=1.0 - decay)
+      gate_a = torch.clamp(1.0 - ((self.air_ema_a - self.air_ema_b) - 0.10) / 0.10, 0.0, 1.0)
+      gate_b = torch.clamp(1.0 - ((self.air_ema_b - self.air_ema_a) - 0.10) / 0.10, 0.0, 1.0)
+      dense_diag = torch.maximum(a_up.float() * gate_a, b_up.float() * gate_b) * q_air
+      env.extras["log"]["Metrics/dgv2_gate_a"] = gate_a.mean()
+      env.extras["log"]["Metrics/dgv2_gate_b"] = gate_b.mean()
       blended = a * (0.5 * self.last_gait + 0.5 * dense_diag) + (1.0 - a) * end
       step_m = steer > kw.get("straight_threshold", 1e-3)
       step_blended = (1.0 - 0.5 * a) * out + (0.5 * a) * dense_diag
