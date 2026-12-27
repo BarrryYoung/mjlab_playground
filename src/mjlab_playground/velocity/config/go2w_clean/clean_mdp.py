@@ -1209,16 +1209,40 @@ class variable_posture_terrain(mdp.variable_posture):
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
     super().__init__(cfg, env)
+    asset = env.scene[cfg.params["asset_cfg"].name]
+    _, self._joint_names = asset.find_joints(cfg.params["asset_cfg"].joint_names)
+    self._device = env.device
+    self._std_keys: dict[str, tuple | None] = {
+      "std_standing": self._dict_key(cfg.params.get("std_standing")),
+      "std_walking": self._dict_key(cfg.params.get("std_walking")),
+      "std_running": self._dict_key(cfg.params.get("std_running")),
+      "std_rolling": self._dict_key(cfg.params.get("std_rolling")),
+    }
     if cfg.params.get("std_rolling") is not None:
-      asset = env.scene[cfg.params["asset_cfg"].name]
-      _, joint_names = asset.find_joints(cfg.params["asset_cfg"].joint_names)
-      _, _, std_rolling = resolve_matching_names_values(
-        data=cfg.params["std_rolling"],
-        list_of_strings=joint_names,
-      )
-      self.std_rolling = torch.tensor(std_rolling, device=env.device, dtype=torch.float32)
+      self.std_rolling = self._resolve_std(cfg.params["std_rolling"])
     else:
       self.std_rolling = self.std_walking
+
+  @staticmethod
+  def _dict_key(d) -> tuple | None:
+    if d is None:
+      return None
+    return tuple(sorted((str(k), float(v)) for k, v in d.items()))
+
+  def _resolve_std(self, d) -> torch.Tensor:
+    _, _, vals = resolve_matching_names_values(data=d, list_of_strings=self._joint_names)
+    return torch.tensor(vals, device=self._device, dtype=torch.float32)
+
+  def _maybe_refresh_std(self, name: str, d) -> None:
+    key = self._dict_key(d)
+    if key == self._std_keys.get(name):
+      return
+    self._std_keys[name] = key
+    if d is None:
+      if name == "std_rolling":
+        self.std_rolling = self.std_walking
+      return
+    setattr(self, name, self._resolve_std(d))
 
   def __call__(  # type: ignore[override]
     self,
@@ -1240,7 +1264,10 @@ class variable_posture_terrain(mdp.variable_posture):
     flat_scale: float = 1.0,
     off_flat_standing_scale: float = 1.0,
   ) -> torch.Tensor:
-    del std_standing, std_walking, std_running, std_rolling
+    self._maybe_refresh_std("std_standing", std_standing)
+    self._maybe_refresh_std("std_walking", std_walking)
+    self._maybe_refresh_std("std_running", std_running)
+    self._maybe_refresh_std("std_rolling", std_rolling)
     asset = env.scene[asset_cfg.name]
     command = env.command_manager.get_command(command_name)
     assert command is not None
@@ -1703,16 +1730,16 @@ class clean_rough_curriculum:
 def clean_flat_curriculum(
   env: ManagerBasedRlEnv,
   env_ids: torch.Tensor | slice,
-  stage_b_start: int = 43200,   # iter 1800 (24 steps/iter, matches v11b)
-  stage_b_end: int = 86400,     # iter 3600
-  stage_c_start: int = 86400,   # iter 3600
-  stage_c_end: int = 120000,    # iter 5000 (then steady 5000..8000)
+  stage_b_start: int = 28800,   # iter 1200 (24 steps/iter)
+  stage_b_end: int = 60000,     # iter 2500
+  stage_c_start: int = 60000,   # iter 2500
+  stage_c_end: int = 86400,     # iter 3600 (then steady 3600..8000 = 4400 iters)
   update_levels: int = 10,
 ) -> dict[str, torch.Tensor]:
   """Condensed single-shot Stage-1 curriculum reproducing v11b -> v12_arch_val -> v12e@9250:
-    Stage A (0..43200):      exact v11b boot smooth_hip_guard (0.0/0.05/0.08), track_ang=2.2, fsc=0.0 (DR=0, obs_delay=(0,)).
-    Stage B (43200..86400):  v11b-exact smooth_hip_guard + arch clearance (0->-1.65) + full L2 DR/delay (s_b: 0->1, s_c=0).
-    Stage C (86400..120000): interpolate smoothly to exact v12e@9250 final values (s_c: 0->1).
+    Stage A (0..28800):     exact v11b boot smooth_hip_guard (0.0/0.05/0.08), track_ang=2.2, loose pose calf=0.36 (DR=0, obs_delay=(0,)).
+    Stage B (28800..60000): v11b-exact smooth_hip_guard + arch clearance + full L2 DR/delay (s_b: 0->1, s_c=0).
+    Stage C (60000..86400): interpolate smoothly (incl. pose calf 0.36->0.28) to exact v12e@9250 final values (s_c: 0->1).
   """
   out = rough_mdp.l2_aligned_dr_curriculum(
     env,
@@ -1749,7 +1776,28 @@ def clean_flat_curriculum(
         _lerp(2.2, 6.4, sb),
         {"std": _lerp(0.45, 0.18, sb), "l1_ratio": _lerp(0.0, 0.48, sb)},
       ),
-      ("pose", _lerp(_lerp(1.0, 1.30, sb), 1.40, sc), {"roll_blend": _lerp(0.0, 1.0, sb)}),
+      (
+        "pose",
+        _lerp(_lerp(1.0, 1.30, sb), 1.40, sc),
+        {
+          "roll_blend": _lerp(0.0, 1.0, sb),
+          "std_rolling": {
+            r".*(FR|FL|RR|RL)_hip_joint.*": 0.16,
+            r".*(FR|FL|RR|RL)_thigh_joint.*": _lerp(0.11, 0.12, sc),
+            r".*(FR|FL|RR|RL)_calf_joint.*": _lerp(0.36, 0.28, sc),
+          },
+          "std_walking": {
+            r".*(FR|FL|RR|RL)_hip_joint.*": 0.32,
+            r".*(FR|FL|RR|RL)_thigh_joint.*": _lerp(0.22, 0.21, sc),
+            r".*(FR|FL|RR|RL)_calf_joint.*": _lerp(0.36, 0.34, sc),
+          },
+          "std_running": {
+            r".*(FR|FL|RR|RL)_hip_joint.*": 0.32,
+            r".*(FR|FL|RR|RL)_thigh_joint.*": _lerp(0.22, 0.21, sc),
+            r".*(FR|FL|RR|RL)_calf_joint.*": _lerp(0.36, 0.34, sc),
+          },
+        },
+      ),
       (
         "dgv2",
         _lerp(_lerp(1.05, 1.00, sb), 0.85, sc),

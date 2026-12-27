@@ -436,8 +436,8 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     },
   )
 
-  # Bootstrap vs final weights (clean_flat_curriculum ramps over iters 1800..3800).
-  boot = {"alpha0": 1.0, "alpha1": 0.0, "ramp_start": 21600, "ramp_end": 40800}
+  # Bootstrap vs final weights (clean_flat_curriculum ramps Stage B iters 1200..2500, Stage C 2500..3600).
+  boot = {"alpha0": 1.0, "alpha1": 0.0, "ramp_start": 14400, "ramp_end": 28800}
   final = play
   cfg.rewards = {
     "track_linear_velocity": RewardTermCfg(
@@ -601,8 +601,8 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "soft_force_thresh": 140.0,
         "soft_force_sigma": 55.0,
         "soft_land_blend": 1.0 if final else 0.0,
-        "ramp_start": 0 if final else 21600,
-        "ramp_end": 0 if final else 40800,
+        "ramp_start": 0 if final else 14400,
+        "ramp_end": 0 if final else 28800,
       },
     ),
     "soft_contact_force_substep": RewardTermCfg(
@@ -625,10 +625,10 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "clean_flat_curr": CurriculumTermCfg(
         func=clean_mdp.clean_flat_curriculum,
         params={
-          "stage_b_start": 43200,
-          "stage_b_end": 86400,
-          "stage_c_start": 86400,
-          "stage_c_end": 120000,
+          "stage_b_start": 28800,
+          "stage_b_end": 60000,
+          "stage_c_start": 60000,
+          "stage_c_end": 86400,
           "update_levels": 10,
         },
       ),
