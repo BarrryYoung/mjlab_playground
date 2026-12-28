@@ -1057,7 +1057,10 @@ class hip_unload_step:
         & (self.since_d[self.rows, other] >= cooldown_s)
       )
       # Clear expired pair window so we wait cleanly for the next clock cycle.
-      self.pair_pending &= ~(self.since > pair_window_s)
+      # Only judge expiry after the lead lift has finished (`owed` False): during an
+      # in-progress lift `since` is still ~period (large) and would wipe pair_pending
+      # on the very next step, killing the second diagonal of the pair.
+      self.pair_pending &= ~((~self.owed) & (self.since > pair_window_s))
       trig = first_due | (pair_due & ~first_due)
       lead_tgt = torch.where(torch.sin(clock.phi) >= 0.0, 0, 1)
       new_tgt = torch.where(first_due, lead_tgt, other)
