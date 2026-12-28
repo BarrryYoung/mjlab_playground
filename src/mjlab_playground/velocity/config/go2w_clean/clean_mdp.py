@@ -860,6 +860,17 @@ class hip_unload_step:
     - Initializes `since = entry_since_s (1.6 s)` on reset/straight-entry (with `max_idle_s=3.6`),
       eliminating the t=0.3s startup twitch while guaranteeing a symmetric pair around t=2.0..2.6s.
     - Trims 30+ legacy knobs down to a readable, orthogonal specification.
+
+  `dense_debt=True` (needs the shared `unload_phase_clock`) makes the owed phase dense:
+    - A due step stays owed until it is done; there is no timeout. If a new clock cycle
+      starts first, the debt moves to that cycle's diagonal, so it always matches the
+      phase the actor observes.
+    - Until both target wheels are up, each wheel pays linearly for its distance to a
+      reference that rises to `h_target` and holds there. Unloading the target wheels
+      earns a small credit, which gives a gradient before the wheels leave the ground.
+    - Lifting only one target wheel is no longer punished; lifting the other diagonal is.
+    - Once both are up, the half-sine arch is paid linearly, for at most `air_budget_s`
+      per debt, so repeated hops or hovering cannot farm it.
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
@@ -906,6 +917,7 @@ class hip_unload_step:
     self.td_f_pk = torch.zeros((n, 2), device=dev)
     self.last_cycle_idx = torch.zeros(n, dtype=torch.long, device=dev)
     self.pair_pending = torch.zeros(n, dtype=torch.bool, device=dev)
+    self.air_used = torch.zeros(n, device=dev)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
@@ -920,6 +932,7 @@ class hip_unload_step:
     self.td_f_pk[env_ids] = 0.0
     self.last_cycle_idx[env_ids] = 0
     self.pair_pending[env_ids] = False
+    self.air_used[env_ids] = 0.0
 
   def state(self) -> torch.Tensor:
     """4-dim Critic state: [owed_A, owed_B, since_norm, last_parity_and_pair_window]."""
@@ -968,6 +981,10 @@ class hip_unload_step:
     hi_speed_soft_force_thresh: float = 175.0,
     scan_sensor_name: str | None = None,
     flat_std: float = 0.006,
+    dense_debt: bool = False,
+    miss_w: float = 1.0,
+    unload_w: float = 0.3,
+    air_budget_s: float = 0.40,
   ) -> torch.Tensor:
     self.entry_since_s = entry_since_s
     self.max_idle_s = period_s
@@ -1026,7 +1043,11 @@ class hip_unload_step:
         torch.floor((t_clk - period_s + 1e-5) / period_s).long() + 1,
         torch.zeros_like(self.last_cycle_idx),
       )
-      first_due = m & (~self.owed) & (cycle_idx > self.last_cycle_idx)
+      can_start = ~self.owed
+      if dense_debt:
+        # Unpaid debt follows the clock to the new cycle's diagonal (not mid-swing).
+        can_start = can_start | (~self.swung & (self.max_air <= 0.0))
+      first_due = m & can_start & (cycle_idx > self.last_cycle_idx)
       pair_due = (
         m
         & (~self.owed)
@@ -1046,6 +1067,7 @@ class hip_unload_step:
       )
       self.tgt = torch.where(trig, new_tgt, self.tgt)
     else:
+      assert not dense_debt, "dense_debt requires the unload_phase_clock observation"
       pair_due = (
         (self.since >= min_gap_s)
         & (self.since <= pair_window_s)
@@ -1065,6 +1087,10 @@ class hip_unload_step:
     wz = robot.data.body_link_pos_w[:, :, 2].gather(1, self.wb[self.tgt])
     self.z0 = torch.where(trig[:, None], wz, self.z0)
     self.zpk = torch.where(trig[:, None], wz, torch.maximum(self.zpk, wz))
+
+    if dense_debt:
+      # The trigger may catch a wheel mid-air: use its lowest height as ground level.
+      self.z0 = torch.where(self.owed[:, None], torch.minimum(self.z0, wz), self.z0)
 
     data = env.scene[sensor_name].data
     up = data.found == 0
@@ -1088,6 +1114,7 @@ class hip_unload_step:
       t_air > q_air_cap_s, torch.exp(-torch.square((t_air - q_air_cap_s) / 0.10)), 1.0
     )
     self.max_air = torch.where(trig, torch.zeros_like(self.max_air), self.max_air)
+    self.air_used = torch.where(trig, torch.zeros_like(self.air_used), self.air_used)
     self.td_f_pk = torch.where(trig[:, None], torch.zeros_like(self.td_f_pk), self.td_f_pk)
     self.max_air = torch.where(
       self.owed & t_up, torch.maximum(self.max_air, t_air), self.max_air
@@ -1125,13 +1152,39 @@ class hip_unload_step:
     owed_r = torch.where(
       t_up, 0.65 * qa, torch.where(all_down, 0.0, unowed_lift_pay)
     )
-    r = torch.where(self.owed & ~done, owed_r, not_owed_r) + bonus
-
     ta = air.gather(1, ti)
     href = h_target * torch.sin(torch.pi * (ta / href_dur_s).clamp(0.0, 1.0))
-    hd = torch.exp(-torch.square((wz - self.z0 - href) / 0.015)).mean(1)
-    guide_ok = self.owed & t_up & (self.owed_t <= 0.70) & (cd_ok > 0.5)
-    r = r + h_dense_w * hd * guide_ok.float()
+    if dense_debt:
+      h_now = (wz - self.z0).clamp(min=0.0)
+      self.air_used = self.air_used + self.step_dt * (self.owed & t_up).float()
+      in_budget = (self.air_used <= air_budget_s).float()
+      arch = (1.0 - (h_now - href).abs() / h_target).clamp(0.0, 1.0).mean(1)
+      lift_r = (0.65 * qa + h_dense_w * arch) * in_budget
+      rise = (2.0 * self.owed_t[:, None] / href_dur_s).clamp(0.0, 1.0)
+      ref_up = h_target * torch.sin(0.5 * torch.pi * rise)
+      miss = ((ref_up - h_now) / h_target).clamp(0.0, 1.0).mean(1)
+      load = f_pk_tgt.sum(1) / f_pk_all.sum(1).clamp(min=1.0)
+      unload = (1.0 - 2.0 * load).clamp(0.0, 1.0)
+      wrong = up.gather(1, oi).any(1)
+      try_r = -miss_w * miss + unload_w * unload * (~wrong).float()
+      # A completed swing may touch down one wheel at a time without being charged.
+      try_r = torch.where(self.swung, torch.zeros_like(try_r), try_r)
+      try_r = try_r + unowed_lift_pay * wrong.float()
+      owed_r = torch.where(t_up, lift_r, try_r)
+      r = torch.where(self.owed & ~done, owed_r, not_owed_r) + bonus
+      env.extras["log"]["Metrics/unload_miss"] = (miss * self.owed.float()).sum() / (
+        self.owed.float().sum().clamp(min=1.0)
+      )
+      env.extras["log"]["Metrics/unload_owed_frac"] = (self.owed & m).float().sum() / (
+        m.float().sum().clamp(min=1.0)
+      )
+      # Paying late clears every cycle that has started, so the next debt waits for the clock.
+      self.last_cycle_idx = torch.where(done, cycle_idx, self.last_cycle_idx)
+    else:
+      r = torch.where(self.owed & ~done, owed_r, not_owed_r) + bonus
+      hd = torch.exp(-torch.square((wz - self.z0 - href) / 0.015)).mean(1)
+      guide_ok = self.owed & t_up & (self.owed_t <= 0.70) & (cd_ok > 0.5)
+      r = r + h_dense_w * hd * guide_ok.float()
 
     td_f_done = self.td_f_pk.max(1).values
     self.last = torch.where(done, self.tgt, self.last)

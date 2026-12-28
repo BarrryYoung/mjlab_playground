@@ -623,6 +623,10 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "soft_land_blend": 1.0 if final else 0.0,
         "ramp_start": 0 if final else 14400,
         "ramp_end": 0 if final else 28800,
+        "dense_debt": True,
+        "miss_w": 1.0,
+        "unload_w": 0.3,
+        "air_budget_s": 0.40,
       },
     ),
     "soft_contact_force_substep": RewardTermCfg(
@@ -942,6 +946,7 @@ def unitree_go2w_rough_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
       "ramp_start": 0,
       "ramp_end": 0,
       "posture_terrains": ("flat",),
+      "dense_debt": False,
     },
   )
   # Soft-landing term: strictly flat-only (0.0 off-flat so rough/slopes/stairs are uninhibited!).
