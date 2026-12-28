@@ -1928,7 +1928,7 @@ def clean_flat_curriculum(
           "roll_blend": _lerp(0.0, 1.0, sb),
           "std_rolling": {
             r".*(FR|FL|RR|RL)_hip_joint.*": 0.16,
-            r".*(FR|FL|RR|RL)_thigh_joint.*": _lerp(0.11, 0.12, sc),
+            r".*(FR|FL|RR|RL)_thigh_joint.*": 0.06,
             r".*(FR|FL|RR|RL)_calf_joint.*": _lerp(0.36, 0.28, sc),
           },
           "std_walking": {

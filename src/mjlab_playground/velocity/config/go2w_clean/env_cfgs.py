@@ -507,7 +507,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         },
         "std_rolling": {
           r".*(FR|FL|RR|RL)_hip_joint.*": 0.16,
-          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.12 if final else 0.11,
+          r".*(FR|FL|RR|RL)_thigh_joint.*": 0.06,
           r".*(FR|FL|RR|RL)_calf_joint.*": 0.28 if final else 0.36,
         },
         "std_walking": {
