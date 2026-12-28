@@ -85,15 +85,23 @@ def mirror_actions_go2w(actions: torch.Tensor) -> torch.Tensor:
 def mirror_actor_obs_go2w(actor_obs: torch.Tensor) -> torch.Tensor:
   dim = actor_obs.shape[-1]
   extra_wheel_disp = False
-  if dim == 346:  # 342 (H6) + 4 (signed 6-frame wheel displacement FR/FL/RR/RL)
+  extra_phase_h6 = False
+  if dim == 354:  # 342 (H6) + 12 (H6 x 2-dim [sin(phi), cos(phi)] unload_phase)
+    extra_phase_h6 = True
+    core = actor_obs[:, :342]
+    phase = actor_obs[:, 342:354]
+    wdisp = None
+  elif dim == 346:  # 342 (H6) + 4 (signed 6-frame wheel displacement FR/FL/RR/RL)
     extra_wheel_disp = True
     core = actor_obs[:, :342]
     wdisp = actor_obs[:, 342:]
+    phase = None
   elif dim % 57 == 0:
     core = actor_obs
     wdisp = None
+    phase = None
   else:
-    raise ValueError(f"Expected Go2W IsaacObs actor dim multiple of 57 (or 346), got {dim}")
+    raise ValueError(f"Expected Go2W IsaacObs actor dim multiple of 57 (or 346/354), got {dim}")
   h = core.shape[-1] // 57
   chunks = torch.split(core, [3 * h, 3 * h, 3 * h, 16 * h, 16 * h, 16 * h], dim=-1)
   ang_vel = _mirror_vec3_seq(chunks[0], (-1.0, 1.0, -1.0))
@@ -106,6 +114,8 @@ def mirror_actor_obs_go2w(actor_obs: torch.Tensor) -> torch.Tensor:
   if extra_wheel_disp and wdisp is not None:
     fp = torch.tensor(_FOOT_PERM, device=actor_obs.device, dtype=torch.long)
     out = torch.cat([out, wdisp[..., fp]], dim=-1)
+  if extra_phase_h6 and phase is not None:
+    out = torch.cat([out, -phase], dim=-1)
   return out
 
 

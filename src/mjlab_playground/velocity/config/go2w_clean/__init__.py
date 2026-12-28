@@ -19,7 +19,7 @@ from .env_cfgs import (
 _SYM_CFG = {
   "use_data_augmentation": False,
   "use_mirror_loss": True,
-  "mirror_loss_coeff": 0.05,
+  "mirror_loss_coeff": 0.10,
   "data_augmentation_func": "mjlab_playground.velocity.config.go2w_rough.symmetry:mirror_go2w_h6",
 }
 

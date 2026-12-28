@@ -410,7 +410,7 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   )
   _apply_real_id_and_l2_events(cfg, play=play, gentle_start=not play)
 
-  # Critic: exact 85-dim flat prefix + 4-dim hip_unload state = 89 dims total.
+  # Critic: exact 85-dim flat prefix + 4-dim hip_unload state + 2-dim unload_phase = 91 dims total.
   critic = cfg.observations["critic"]
   critic.nan_policy = "sanitize"
   for k, tcfg in list(critic.terms.items()):
@@ -421,13 +421,33 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     params={"reward_name": "hip_unload_step"},
     clip=(-10.0, 10.0),
   )
+  _phase_params = {
+    "command_name": "twist",
+    "period_s": 4.0,
+    "entry_since_s": 2.0,
+    "vx_step_min": 0.2,
+    "straight_threshold": 1e-3,
+    "random_parity": not play,
+  }
+  critic.terms["unload_phase"] = ObservationTermCfg(
+    func=clean_mdp.unload_phase_state,
+    clip=(-2.0, 2.0),
+  )
+  cfg.observations["actor"].terms["unload_phase"] = ObservationTermCfg(
+    func=clean_mdp.unload_phase_clock,
+    params=dict(_phase_params),
+    noise=None,
+    delay_min_lag=0,
+    delay_max_lag=0,
+    clip=(-2.0, 2.0),
+  )
 
   # Balanced 7-bucket velocity mix matching eval workload.
-  # Window (2.0, 5.2) s ensures straight commands reliably span hip_unload_step period (3.4 -> 3.7 s).
+  # Window (2.4, 6.5) s ensures straight commands reliably span 1-2 full 4.0s unload cycles.
   cfg.commands["twist"] = replace(
     cfg.commands["twist"],
     deadzone=0.05,
-    resampling_time_range=(2.0, 5.2),
+    resampling_time_range=(2.4, 6.5),
     long_speed=(0.8, 1.0),
     vx_forward_prob=0.5,
     p={
@@ -584,8 +604,8 @@ def unitree_go2w_flat_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       params={
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
-        "period_s": 3.7 if final else 3.4,
-        "entry_since_s": 1.8,
+        "period_s": 4.0,
+        "entry_since_s": 2.0,
         "min_gap_s": 0.08,
         "pair_window_s": 0.65,
         "cooldown_s": 3.0,

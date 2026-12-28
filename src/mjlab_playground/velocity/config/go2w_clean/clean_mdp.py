@@ -744,6 +744,113 @@ class hip_thermal_excess:
     return straight_cost * straight.float()
 
 
+class unload_phase_clock:
+  """Deterministic 2-dim straight-unload phase clock: [sin(phi), cos(phi)] * is_straight.
+
+  Shared between Actor (`unload_phase` obs), Critic, and `hip_unload_step` via
+  `env._unload_phase_clock`. Guarded by `env.common_step_counter` so reward and
+  end-of-step observation always read the exact same `t_straight` and `phi`.
+  """
+
+  def __init__(self, cfg, env: ManagerBasedRlEnv):
+    self.period_s = float(cfg.params.get("period_s", 4.0))
+    self.entry_since_s = float(cfg.params.get("entry_since_s", 2.0))
+    self.vx_step_min = float(cfg.params.get("vx_step_min", 0.2))
+    self.straight_threshold = float(cfg.params.get("straight_threshold", 1e-3))
+    self.random_parity = bool(cfg.params.get("random_parity", False))
+    n, dev = env.num_envs, env.device
+    self.t_straight = torch.zeros(n, device=dev)
+    self.was_straight = torch.zeros(n, dtype=torch.bool, device=dev)
+    self.is_straight = torch.zeros(n, dtype=torch.bool, device=dev)
+    self.parity = torch.zeros(n, device=dev)
+    self.phi = torch.zeros(n, device=dev)
+    self._last_step = -1
+    self._last_out = torch.zeros((n, 2), device=dev)
+    env._unload_phase_clock = self
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      self.t_straight.zero_()
+      self.was_straight.zero_()
+      self.is_straight.zero_()
+      self.parity.zero_()
+      self.phi.zero_()
+      self._last_out.zero_()
+      self._last_step = -1
+      return
+    self.t_straight[env_ids] = 0.0
+    self.was_straight[env_ids] = False
+    self.is_straight[env_ids] = False
+    self.parity[env_ids] = 0.0
+    self.phi[env_ids] = 0.0
+    self._last_out[env_ids] = 0.0
+
+  def advance(
+    self,
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    period_s: float | None = None,
+    entry_since_s: float | None = None,
+    vx_step_min: float | None = None,
+    straight_threshold: float | None = None,
+    random_parity: bool | None = None,
+  ) -> torch.Tensor:
+    step = int(env.common_step_counter)
+    if step == self._last_step:
+      return self._last_out
+    self._last_step = step
+
+    p_s = self.period_s if period_s is None else float(period_s)
+    e_s = self.entry_since_s if entry_since_s is None else float(entry_since_s)
+    v_min = self.vx_step_min if vx_step_min is None else float(vx_step_min)
+    s_thr = self.straight_threshold if straight_threshold is None else float(straight_threshold)
+    rnd_par = self.random_parity if random_parity is None else bool(random_parity)
+
+    cmd = env.command_manager.get_command(command_name)
+    assert cmd is not None
+    steer = torch.hypot(cmd[:, 1], 0.5 * cmd[:, 2])
+    is_straight = (steer <= s_thr) & (cmd[:, 0].abs() >= v_min)
+    entered = is_straight & (~self.was_straight)
+    if rnd_par and entered.any():
+      rnd_p = torch.randint(0, 2, (env.num_envs,), device=env.device, dtype=cmd.dtype) * math.pi
+      self.parity = torch.where(entered, rnd_p, self.parity)
+    base_t = torch.where(entered, torch.full_like(self.t_straight, e_s), self.t_straight)
+    self.t_straight = torch.where(
+      is_straight, base_t + env.step_dt, torch.zeros_like(self.t_straight)
+    )
+    self.was_straight = is_straight
+    self.is_straight = is_straight
+    self.phi = self.parity + (math.pi / p_s) * (self.t_straight - e_s)
+    gate = is_straight.to(dtype=cmd.dtype).unsqueeze(1)
+    self._last_out = torch.stack((torch.sin(self.phi), torch.cos(self.phi)), dim=1) * gate
+    return self._last_out
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    period_s: float = 4.0,
+    entry_since_s: float = 2.0,
+    vx_step_min: float = 0.2,
+    straight_threshold: float = 1e-3,
+    random_parity: bool = False,
+  ) -> torch.Tensor:
+    self.period_s = float(period_s)
+    self.entry_since_s = float(entry_since_s)
+    self.vx_step_min = float(vx_step_min)
+    self.straight_threshold = float(straight_threshold)
+    self.random_parity = bool(random_parity)
+    return self.advance(env, command_name=command_name)
+
+
+def unload_phase_state(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Read-only 2-dim view of the single shared `unload_phase_clock` (for Critic)."""
+  clk = getattr(env, "_unload_phase_clock", None)
+  if clk is None:
+    return torch.zeros((env.num_envs, 2), device=env.device)
+  return clk.advance(env)
+
+
 class hip_unload_step:
   """Clean paired 1-2 alternating diagonal hip-release step on straight driving.
 
@@ -797,6 +904,8 @@ class hip_unload_step:
     self.z0 = torch.zeros((n, 2), device=dev)
     self.zpk = torch.zeros((n, 2), device=dev)
     self.td_f_pk = torch.zeros((n, 2), device=dev)
+    self.last_cycle_idx = torch.zeros(n, dtype=torch.long, device=dev)
+    self.pair_pending = torch.zeros(n, dtype=torch.bool, device=dev)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
@@ -809,6 +918,8 @@ class hip_unload_step:
     self.owed_t[env_ids] = 0.0
     self.max_air[env_ids] = 0.0
     self.td_f_pk[env_ids] = 0.0
+    self.last_cycle_idx[env_ids] = 0
+    self.pair_pending[env_ids] = False
 
   def state(self) -> torch.Tensor:
     """4-dim Critic state: [owed_A, owed_B, since_norm, last_parity_and_pair_window]."""
@@ -865,8 +976,14 @@ class hip_unload_step:
 
     cmd = env.command_manager.get_command(command_name)
     assert cmd is not None
-    steer = cmd[:, 1].abs() + cmd[:, 2].abs()
-    m = (steer <= straight_threshold) & (cmd[:, 0].abs() >= vx_step_min)
+    clock = getattr(env, "_unload_phase_clock", None)
+    if clock is not None:
+      clock.advance(env, command_name=command_name)
+      steer = torch.hypot(cmd[:, 1], 0.5 * cmd[:, 2])
+      m = (steer <= straight_threshold) & (cmd[:, 0].abs() >= vx_step_min)
+    else:
+      steer = cmd[:, 1].abs() + cmd[:, 2].abs()
+      m = (steer <= straight_threshold) & (cmd[:, 0].abs() >= vx_step_min)
     if posture_terrains is not None:
       m = m & terrain_in(env, posture_terrains)
       if scan_sensor_name is not None:
@@ -898,18 +1015,46 @@ class hip_unload_step:
     self.was_straight = m
     self.owed &= m
     self.swung &= self.owed
+    self.pair_pending &= m
+    self.last_cycle_idx = torch.where(m, self.last_cycle_idx, torch.zeros_like(self.last_cycle_idx))
 
     other = 1 - self.last
-    pair_due = (
-      (self.since >= min_gap_s)
-      & (self.since <= pair_window_s)
-      & (self.since_d[self.rows, other] >= cooldown_s)
-    )
-    first_due = self.since >= (self._eff_period if self._eff_period is not None else period_s)
-    trig = m & ~self.owed & (pair_due | first_due)
+    if clock is not None:
+      t_clk = clock.t_straight
+      cycle_idx = torch.where(
+        t_clk >= period_s - 1e-5,
+        torch.floor((t_clk - period_s + 1e-5) / period_s).long() + 1,
+        torch.zeros_like(self.last_cycle_idx),
+      )
+      first_due = m & (~self.owed) & (cycle_idx > self.last_cycle_idx)
+      pair_due = (
+        m
+        & (~self.owed)
+        & self.pair_pending
+        & (self.since >= min_gap_s)
+        & (self.since <= pair_window_s)
+        & (self.since_d[self.rows, other] >= cooldown_s)
+      )
+      # Clear expired pair window so we wait cleanly for the next clock cycle.
+      self.pair_pending &= ~(self.since > pair_window_s)
+      trig = first_due | (pair_due & ~first_due)
+      lead_tgt = torch.where(torch.sin(clock.phi) >= 0.0, 0, 1)
+      new_tgt = torch.where(first_due, lead_tgt, other)
+      self.last_cycle_idx = torch.where(first_due, cycle_idx, self.last_cycle_idx)
+      self.pair_pending = torch.where(
+        first_due, torch.ones_like(self.pair_pending), torch.where(pair_due & ~first_due, torch.zeros_like(self.pair_pending), self.pair_pending)
+      )
+      self.tgt = torch.where(trig, new_tgt, self.tgt)
+    else:
+      pair_due = (
+        (self.since >= min_gap_s)
+        & (self.since <= pair_window_s)
+        & (self.since_d[self.rows, other] >= cooldown_s)
+      )
+      first_due = self.since >= (self._eff_period if self._eff_period is not None else period_s)
+      trig = m & ~self.owed & (pair_due | first_due)
+      self.tgt = torch.where(trig, other, self.tgt)
 
-    # Strict alternation: always trigger the opposite diagonal from `last`.
-    self.tgt = torch.where(trig, other, self.tgt)
     self.owed |= trig
     self.owed_t = torch.where(
       self.owed & ~trig, self.owed_t + self.step_dt, torch.zeros_like(self.owed_t)
@@ -1834,7 +1979,8 @@ def clean_flat_curriculum(
         "hip_unload_step",
         _lerp(_lerp(2.5, 3.0, sb), 2.8, sc),
         {
-          "period_s": _lerp(3.4, 3.7, sb),
+          "period_s": 4.0,
+          "entry_since_s": 2.0,
           "h_target": _lerp(_lerp(0.044, 0.038, sb), 0.033, sc),
           "h_dense_w": 2.2,
           "href_dur_s": _lerp(0.23, 0.29, sb),
