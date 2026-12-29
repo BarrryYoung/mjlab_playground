@@ -43,6 +43,7 @@ def _clean_rough_anchor_rl_cfg():
     **alg_kwargs,
     symmetry_cfg=_SYM_CFG,
     anchor_coeff=0.28,
+    anchor_action_dims=12,
     flat_std=0.006,
     anchor_loss_type="kl_mean",
     min_std=0.15,

@@ -51,6 +51,7 @@ class RslRlPpoTeacherAnchorAlgorithmCfg(RslRlPpoSymmetryAlgorithmCfg):
   anchor_coeff: float = 0.08
   flat_std: float = 0.005
   anchor_loss_type: str = "kl_mean"
+  anchor_action_dims: int = 0
   min_std: float = 0.15
   max_std: float = 1.0
   anchor_mode: str = "flat_scan"
@@ -67,6 +68,7 @@ class TeacherAnchorPPO(PPO):
     anchor_coeff: float = 0.08,
     flat_std: float = 0.005,
     anchor_loss_type: str = "kl_mean",
+    anchor_action_dims: int = 0,
     min_std: float = 0.15,
     max_std: float = 1.0,
     anchor_mode: str = "flat_scan",
@@ -86,6 +88,7 @@ class TeacherAnchorPPO(PPO):
     self.old_cmd_vx_range = old_cmd_vx_range
     self.cmd_start = _hs_meta.get("cmd_start")
     self.anchor_coeff = float(anchor_coeff)
+    self.anchor_action_dims = int(anchor_action_dims)
     self.flat_std = float(flat_std)
     self.anchor_loss_type = anchor_loss_type
     self.min_std = float(min_std)
@@ -322,9 +325,14 @@ class TeacherAnchorPPO(PPO):
         with torch.no_grad():
           teacher_mean = self.teacher_actor(orig_obs[anchor_mask])
         diff = student_mean - teacher_mean
+        tvar = self.teacher_var
+        if self.anchor_action_dims > 0:
+          diff = diff[:, : self.anchor_action_dims]
+          if torch.is_tensor(tvar) and tvar.numel() > 1:
+            tvar = tvar[..., : self.anchor_action_dims]
         flat_rmse = diff.square().mean().sqrt().item()
         if self.anchor_loss_type == "kl_mean":
-          anchor_loss = (diff.square() / (2.0 * self.teacher_var)).sum(dim=-1).mean()
+          anchor_loss = (diff.square() / (2.0 * tvar)).sum(dim=-1).mean()
         else:
           anchor_loss = diff.square().mean()
         loss = loss + self.anchor_coeff * anchor_loss
