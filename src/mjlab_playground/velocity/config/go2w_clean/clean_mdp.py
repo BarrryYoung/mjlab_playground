@@ -1742,3 +1742,104 @@ def clean_flat_curriculum(
         tcfg.params.update(p_upd)
   out["reward_scale"] = torch.tensor(s, device=env.device)
   return out
+
+
+class airborne_wheel_spin_eval_aligned:
+  """Penalize airborne wheel overspeed directly aligned with Eval bit-18: |w_air| <= |vx_cmd|/0.086 + margin."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    sensor_name = cfg.params.get("sensor_name", "feet_ground_contact")
+    sensor = env.scene[sensor_name]
+    foot_names = [s.primary_name.split("_")[0] for s in sensor._slots if s.field_name == "found"]
+    wheel_names = [f"{leg}_wheel_joint" for leg in foot_names]
+    robot = env.scene[cfg.params.get("asset_name", "robot")]
+    ids, found = robot.find_joints(wheel_names, preserve_order=True)
+    assert list(found) == wheel_names, (wheel_names, found)
+    self.wheel_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
+    self._start_step: int | None = None
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    command_name: str = "twist",
+    wheel_radius: float = 0.086,
+    contact_thresh: float = 5.0,
+    eval_train_margin: float = 5.5,
+    lin_coef: float = 2.0,
+    max_excess: float = 22.0,
+    ramp_steps: int = 12000,
+    ramp_init: float = 0.15,
+    asset_name: str = "robot",
+  ) -> torch.Tensor:
+    if self._start_step is None:
+      self._start_step = int(env.common_step_counter)
+    if ramp_steps > 0:
+      prog = min(1.0, max(0.0, (int(env.common_step_counter) - self._start_step) / float(ramp_steps)))
+      scale = ramp_init + (1.0 - ramp_init) * prog
+    else:
+      scale = 1.0
+
+    sensor = env.scene[sensor_name]
+    fh = sensor.data.force_history
+    if fh is not None:
+      f_now = torch.linalg.norm(fh[:, :, 0], dim=-1)
+    else:
+      f_now = torch.linalg.norm(sensor.data.force, dim=-1)
+    in_air = (f_now <= contact_thresh) & (env.episode_length_buf[:, None] > 2)
+
+    cmd = env.command_manager.get_command(command_name)
+    assert cmd is not None
+    vx_cmd = cmd[:, 0:1]
+    cap = vx_cmd.abs() / wheel_radius + eval_train_margin
+
+    dq_wheel = env.scene[asset_name].data.joint_vel[:, self.wheel_ids]
+    excess = torch.clamp(dq_wheel.abs() - cap, min=0.0, max=max_excess)
+    cost = scale * (in_air.float() * (excess.square() + lin_coef * excess)).sum(dim=1)
+
+    if in_air.any():
+      eval_cap = vx_cmd.abs() / wheel_radius + 8.0
+      eval_exc = (dq_wheel.abs() - eval_cap)[in_air].float()
+      log = env.extras["log"]
+      log["Metrics/air_wheel_speed_p95"] = torch.quantile(dq_wheel.abs()[in_air].float(), 0.95)
+      log["Metrics/air_wheel_eval_excess_p95"] = torch.quantile(eval_exc, 0.95)
+      log["Metrics/air_wheel_train_excess_p95"] = torch.quantile(excess[in_air].float(), 0.95)
+      log["Metrics/air_wheel_ramp"] = torch.tensor(scale, device=env.device)
+    return cost
+
+
+class action_rate_l2_ramped:
+  """1st-order action rate L2 penalty ramping smoothly from v13d baseline (-0.010) to stronger leg/wheel rates."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    del cfg, env
+    self._start_step: int | None = None
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    init_scale: float = 0.4,
+    leg_scale: float = 1.0,
+    wheel_scale: float = 0.7,
+    leg_dim: int = 12,
+    stair_terrains: tuple[str, ...] | None = None,
+    stair_scale: float = 0.8,
+    ramp_steps: int = 12000,
+  ) -> torch.Tensor:
+    if self._start_step is None:
+      self._start_step = int(env.common_step_counter)
+    if ramp_steps > 0:
+      prog = min(1.0, max(0.0, (int(env.common_step_counter) - self._start_step) / float(ramp_steps)))
+    else:
+      prog = 1.0
+
+    leg_mult = init_scale + (leg_scale - init_scale) * prog
+    wheel_mult = init_scale + (wheel_scale - init_scale) * prog
+
+    d1_sq = torch.square(env.action_manager.action - env.action_manager.prev_action)
+    cost = leg_mult * d1_sq[:, :leg_dim].sum(dim=1) + wheel_mult * d1_sq[:, leg_dim:].sum(dim=1)
+    if stair_terrains and stair_scale != 1.0:
+      s_mult = 1.0 + (stair_scale - 1.0) * prog
+      on_stairs = terrain_in(env, stair_terrains)
+      cost = torch.where(on_stairs, cost * s_mult, cost)
+    return cost

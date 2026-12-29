@@ -960,6 +960,34 @@ def unitree_go2w_rough_clean_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
     weight=-0.75,
     params={"terrains": _STAIRS_ONLY, "tolerance": 0.35, "command_name": "twist"},
   )
+  r["action_rate_l2"] = RewardTermCfg(
+    func=clean_mdp.action_rate_l2_ramped,
+    weight=-0.025,
+    params={
+      "init_scale": 0.4,
+      "leg_scale": 1.0,
+      "wheel_scale": 0.7,
+      "leg_dim": 12,
+      "stair_terrains": _STAIRS_ONLY,
+      "stair_scale": 0.8,
+      "ramp_steps": 12000,
+    },
+  )
+  r["airborne_wheel_spin"] = RewardTermCfg(
+    func=clean_mdp.airborne_wheel_spin_eval_aligned,
+    weight=-0.020,
+    params={
+      "sensor_name": "feet_ground_contact",
+      "command_name": "twist",
+      "wheel_radius": 0.086,
+      "contact_thresh": 5.0,
+      "eval_train_margin": 5.5,
+      "lin_coef": 2.0,
+      "max_excess": 22.0,
+      "ramp_steps": 12000,
+      "ramp_init": 0.15,
+    },
+  )
 
   if not play:
     cfg.terminations["out_of_terrain_bounds"] = TerminationTermCfg(
